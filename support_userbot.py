@@ -37,7 +37,7 @@ ADMIN_IDS = {int(x.strip()) for x in os.getenv("ADMIN_IDS", "").split(",") if x.
 BACKUP_ADMIN_ID = int(os.getenv("BACKUP_ADMIN_ID", str(next(iter(ADMIN_IDS), 0))))
 
 DB_PATH = os.getenv("DB_PATH", "support_data.db")
-MODEL_NAME = "gemini-2.5-flash"
+MODEL_NAME = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
 
 # ================= DATABASE SETUP =================
 conn = sqlite3.connect(DB_PATH, isolation_level=None)
