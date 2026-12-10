@@ -82,6 +82,9 @@ CREATE TABLE IF NOT EXISTS chat_history (
 ai_client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
 tg_client = TelegramClient(StringSession(SESSION_STRING), API_ID, API_HASH)
 
+# Stores last photo per admin so "send photo first, then command next" works seamlessly
+_last_admin_photo: dict[int, tuple[bytes, float]] = {}
+
 
 # ================= TEXT SANITIZER & SAFE JSON PARSER =================
 def clean_math_text(text: str) -> str:
@@ -119,6 +122,37 @@ def parse_json_safely(raw_text: str) -> dict | None:
             except Exception:
                 return None
         return None
+
+
+def _parse_time_limit_seconds(text: str, default_sec: int = 180) -> int:
+    low = (text or "").lower()
+    m_sec = re.search(r"(\d+)\s*(?:sec|secs|second|seconds|s)\b", low)
+    if m_sec:
+        return max(10, int(m_sec.group(1)))
+    m_min = re.search(r"(\d+)\s*(?:min|mins|minute|minutes|m)\b", low)
+    if m_min:
+        return max(10, int(m_min.group(1)) * 60)
+    return default_sec
+
+
+def _parse_publish_clock(text: str) -> str:
+    m = re.search(r"\b([01]?\d|2[0-3]):([0-5]\d)\b", text or "")
+    if not m:
+        return ""
+    return f"{int(m.group(1)):02d}:{int(m.group(2)):02d}"
+
+
+def _parse_target_date(text: str) -> str:
+    low = (text or "").lower()
+    m_iso = re.search(r"\b(20\d{2}-\d{2}-\d{2})\b", low)
+    if m_iso:
+        return m_iso.group(1)
+    now_utc = datetime.now(timezone.utc)
+    if "tomorrow" in low or "ertaga" in low:
+        return (now_utc + timedelta(days=1)).strftime("%Y-%m-%d")
+    if "today" in low or "bugun" in low:
+        return now_utc.strftime("%Y-%m-%d")
+    return "next"
 
 
 # ================= GEMINI RETRY + FALLBACK HELPER =================
@@ -163,7 +197,7 @@ async def generate_with_retry(contents, config, retries: int = 6):
     raise last_err
 
 
-# ================= ALWAYS-ON VISUAL SOLUTION IMAGE GENERATOR =================
+# ================= VISUAL SOLUTION IMAGE GENERATOR =================
 def _load_font(size: int, bold: bool = False):
     candidates = [
         "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf" if bold else "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
@@ -219,7 +253,7 @@ def _render_unit_circle_plot_bytes() -> bytes:
 
 
 def build_solution_image(solution_text: str, problem_context: str) -> bytes | None:
-    """Always builds a clean visual solution sheet image for every SAT solution."""
+    """Builds a clean visual solution sheet image for SAT solutions."""
     try:
         width = 960
         bg_color = (15, 23, 42)
@@ -497,11 +531,12 @@ Current UTC date: {today_str} (Tomorrow UTC: {tomorrow_str}).
 
 Determine what the Admin wants to do and output ONLY valid JSON:
 {{
-  "intent": "edit_github_code" | "add_sat_question" | "publish_question" | "check_posted_questions" | "show_stats" | "chat",
+  "intent": "edit_github_code" | "add_sat_question" | "publish_question" | "check_posted_questions" | "solve_for_admin" | "show_stats" | "chat",
   "target_file": "bot.py",
   "reply": "Clear English message to the admin",
   "question_data": {{
     "qdate": "{today_str}, {tomorrow_str}, or next",
+    "publish_time": "HH:MM or empty",
     "answer": "e.g. A, B, C, D or 3/4; 0.75",
     "time_limit": 180,
     "question_text": "Text of the question if not a photo"
@@ -509,9 +544,10 @@ Determine what the Admin wants to do and output ONLY valid JSON:
 }}
 
 Guidelines:
-- Choose "add_sat_question" when the Admin sends an SAT math problem (image or text) and asks to add it (for today -> {today_str}, for tomorrow -> {tomorrow_str}, or if time limit is given like "60 sec is given" -> 60). Carefully solve the problem and check choices (A, B, C, D) before setting "answer".
+- Choose "add_sat_question" when the Admin sends an SAT problem (image or text, including a previously sent image) and asks to add/put/schedule it (today -> {today_str}, tomorrow -> {tomorrow_str}, time like "60 sec" -> 60, clock like "20:41" -> "20:41"). Carefully solve the problem and verify choices A, B, C, D before setting "answer".
+- Choose "solve_for_admin" when the Admin sends a problem and asks for its solution/explanation/answer without adding to queue.
 - Choose "publish_question" when the Admin asks to publish / open / post a queued SAT question immediately right now.
-- Choose "check_posted_questions" when the Admin asks which questions are posted/queued/scheduled on the main bot (e.g. "which questions are posted already", "show queue").
+- Choose "check_posted_questions" when the Admin asks which questions are posted/queued/scheduled on the main bot.
 - Choose "show_stats" ONLY when the Admin specifically asks about support users/students/participants/analytics.
 - Choose "edit_github_code" whenever the Admin asks to modify, fix, update, or add features/rules to the bot code or PDF spec.
 - Choose "chat" for general questions or follow-ups."""
@@ -533,7 +569,14 @@ Your task:
 
 
 async def handle_admin_message(event):
+    admin_id = event.sender_id or 0
     text = (event.raw_text or "").strip()
+    now_ts = time.time()
+
+    if event.photo:
+        fresh_bytes = await event.download_media(bytes)
+        if fresh_bytes:
+            _last_admin_photo[admin_id] = (fresh_bytes, now_ts)
 
     if text.lower() in ("/stats", "stats", "/users"):
         await event.reply(generate_stats_report())
@@ -552,14 +595,21 @@ async def handle_admin_message(event):
 
     async with tg_client.action(event.chat_id, "typing"):
         media_part = None
+        active_photo_bytes: bytes | None = None
         is_pdf = False
+
         if event.document and event.document.mime_type == "application/pdf":
             is_pdf = True
             pdf_bytes = await event.download_media(bytes)
             media_part = types.Part.from_bytes(data=pdf_bytes, mime_type="application/pdf")
         elif event.photo:
-            img_bytes = await event.download_media(bytes)
-            media_part = types.Part.from_bytes(data=img_bytes, mime_type="image/jpeg")
+            active_photo_bytes = _last_admin_photo[admin_id][0]
+            media_part = types.Part.from_bytes(data=active_photo_bytes, mime_type="image/jpeg")
+        else:
+            cached = _last_admin_photo.get(admin_id)
+            if cached and (now_ts - cached[1] <= 900):
+                active_photo_bytes = cached[0]
+                media_part = types.Part.from_bytes(data=active_photo_bytes, mime_type="image/jpeg")
 
         repo_files = await github_list_files()
 
@@ -600,14 +650,34 @@ async def handle_admin_message(event):
             await event.reply(await fetch_main_bot_queue_status())
             return
 
+        if intent == "solve_for_admin":
+            solve_contents = []
+            if media_part:
+                solve_contents.append(media_part)
+            solve_contents.append(text or "Solve this SAT question step-by-step and give the exact final answer.")
+            s_resp = await generate_with_retry(
+                contents=solve_contents,
+                config=types.GenerateContentConfig(
+                    system_instruction=STUDENT_SYSTEM_PROMPT,
+                    temperature=0.1,
+                ),
+            )
+            sol_text = clean_math_text(s_resp.text or "")
+            sol_img = build_solution_image(sol_text, text)
+            if sol_img:
+                await tg_client.send_file(event.chat_id, sol_img, caption="📐 Step-by-Step Visual Solution")
+            await event.reply(sol_text or "Could not generate solution.")
+            return
+
         if intent == "add_sat_question":
             if not MAIN_BOT_USERNAME:
                 await event.reply("⚠️ `MAIN_BOT_USERNAME` is not set in Render environment variables.")
                 return
             qd = route.get("question_data") or {}
-            qdate = qd.get("qdate", "next")
+            qdate = (qd.get("qdate") or "").strip() or _parse_target_date(text)
+            pub_time = (qd.get("publish_time") or "").strip() or _parse_publish_clock(text)
             ans = str(qd.get("answer", "")).strip()
-            tlim = int(qd.get("time_limit") or 180)
+            tlim = int(qd.get("time_limit") or _parse_time_limit_seconds(text, 180))
             qbody = str(qd.get("question_text", "")).strip()
 
             if not ans:
@@ -615,14 +685,19 @@ async def handle_admin_message(event):
                 return
 
             cmd = f"/add {qdate} | {ans} | {tlim}"
-            if event.photo:
-                await tg_client.send_file(MAIN_BOT_USERNAME, event.photo, caption=cmd)
+            extra_note = f"\n• **Scheduled Time:** `{pub_time}`" if pub_time else ""
+
+            if active_photo_bytes:
+                photo_file = io.BytesIO(active_photo_bytes)
+                photo_file.name = "sat_question.jpg"
+                await tg_client.send_file(MAIN_BOT_USERNAME, photo_file, caption=cmd)
             else:
                 await tg_client.send_message(MAIN_BOT_USERNAME, f"{cmd}\n{qbody}".strip())
 
             await event.reply(
                 f"✅ **Question Forwarded to Main Bot ({MAIN_BOT_USERNAME})!**\n\n"
-                f"• **Command:** `{cmd}`\n"
+                f"• **Command:** `{cmd}`"
+                f"{extra_note}\n"
                 f"• **Tip:** Say *\"publish this question now\"* if you want to open it immediately."
             )
             return
