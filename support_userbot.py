@@ -75,7 +75,7 @@ ai_client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
 tg_client = TelegramClient(StringSession(SESSION_STRING), API_ID, API_HASH)
 
 
-# ================= TEXT SANITIZER (NO RAW LATEX IN TELEGRAM) =================
+# ================= TEXT SANITIZER & SAFE JSON PARSER =================
 def clean_math_text(text: str) -> str:
     if not text:
         return ""
@@ -92,6 +92,25 @@ def clean_math_text(text: str) -> str:
     s = re.sub(r"\\text\s*\{([^{}]+)\}", r"\1", s)
     s = s.replace("{", "").replace("}", "")
     return s.strip()
+
+
+def parse_json_safely(raw_text: str) -> dict | None:
+    if not raw_text:
+        return None
+    cleaned = raw_text.strip()
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)
+        cleaned = re.sub(r"\s*```$", "", cleaned)
+    try:
+        return json.loads(cleaned)
+    except Exception:
+        match = re.search(r"\{.*\}", cleaned, flags=re.DOTALL)
+        if match:
+            try:
+                return json.loads(match.group(0))
+            except Exception:
+                return None
+        return None
 
 
 # ================= GEMINI RETRY + FALLBACK HELPER =================
@@ -271,7 +290,7 @@ def build_solution_image(solution_text: str, problem_context: str) -> bytes | No
 
 # ================= GITHUB API HELPERS =================
 async def github_get_file(file_path: str) -> tuple[str, str]:
-    url = f"https://api.github.com/repos/{GITHUB_REPO}/contents/{file_path}?ref={GITHUB_BRANCH}"
+    url = f"[https://api.github.com/repos/](https://api.github.com/repos/){GITHUB_REPO}/contents/{file_path}?ref={GITHUB_BRANCH}"
     headers = {
         "Authorization": f"Bearer {GITHUB_TOKEN}",
         "Accept": "application/vnd.github+json",
@@ -287,7 +306,7 @@ async def github_get_file(file_path: str) -> tuple[str, str]:
 
 
 async def github_update_file(file_path: str, new_content: str, sha: str, commit_msg: str) -> str:
-    url = f"https://api.github.com/repos/{GITHUB_REPO}/contents/{file_path}"
+    url = f"[https://api.github.com/repos/](https://api.github.com/repos/){GITHUB_REPO}/contents/{file_path}"
     headers = {
         "Authorization": f"Bearer {GITHUB_TOKEN}",
         "Accept": "application/vnd.github+json",
@@ -308,7 +327,7 @@ async def github_update_file(file_path: str, new_content: str, sha: str, commit_
 
 
 async def github_list_files() -> list[str]:
-    url = f"https://api.github.com/repos/{GITHUB_REPO}/git/trees/{GITHUB_BRANCH}?recursive=1"
+    url = f"[https://api.github.com/repos/](https://api.github.com/repos/){GITHUB_REPO}/git/trees/{GITHUB_BRANCH}?recursive=1"
     headers = {
         "Authorization": f"Bearer {GITHUB_TOKEN}",
         "Accept": "application/vnd.github+json",
@@ -543,7 +562,11 @@ async def handle_admin_message(event):
                     temperature=0.1,
                 ),
             )
-            route = json.loads(r_resp.text)
+            route = parse_json_safely(r_resp.text)
+            if not route:
+                fallback_msg = clean_math_text(r_resp.text or "") or "Ready! Please clarify your command."
+                await event.reply(fallback_msg)
+                return
         except Exception as e:
             log.exception("Admin router error")
             await event.reply(f"❌ Temporary high demand on Gemini API. Please retry in a few seconds. ({type(e).__name__})")
@@ -638,7 +661,11 @@ async def handle_admin_message(event):
                         temperature=0.1,
                     ),
                 )
-                edit_result = json.loads(e_resp.text)
+                edit_result = parse_json_safely(e_resp.text)
+                if not edit_result:
+                    await status_msg.edit("❌ AI returned malformed JSON while editing code. Please retry.")
+                    return
+
                 updated_code = edit_result.get("updated_code", "").strip()
                 commit_msg = edit_result.get("commit_message", f"AI update to {target_file}")
                 summary = edit_result.get("summary_of_changes", "Code updated successfully.")
