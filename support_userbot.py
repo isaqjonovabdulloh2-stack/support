@@ -5,6 +5,7 @@ import json
 import logging
 import math
 import os
+import re
 import sqlite3
 import tempfile
 import textwrap
@@ -74,6 +75,25 @@ ai_client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
 tg_client = TelegramClient(StringSession(SESSION_STRING), API_ID, API_HASH)
 
 
+# ================= TEXT SANITIZER (NO RAW LATEX IN TELEGRAM) =================
+def clean_math_text(text: str) -> str:
+    if not text:
+        return ""
+    s = text
+    s = s.replace("$$", "").replace("$", "")
+    s = s.replace("\\pm", "±").replace("\\mp", "∓")
+    s = s.replace("\\pi", "π")
+    s = s.replace("\\theta", "θ").replace("\\alpha", "α").replace("\\beta", "β")
+    s = s.replace("\\sqrt", "√")
+    s = s.replace("\\times", "×").replace("\\cdot", "·").replace("\\div", "/")
+    s = s.replace("\\le", "≤").replace("\\ge", "≥").replace("\\neq", "≠").replace("\\ne", "≠")
+    s = s.replace("\\approx", "≈").replace("\\rightarrow", "→").replace("\\Rightarrow", "⇒")
+    s = re.sub(r"\\frac\s*\{([^{}]+)\}\s*\{([^{}]+)\}", r"(\1)/(\2)", s)
+    s = re.sub(r"\\text\s*\{([^{}]+)\}", r"\1", s)
+    s = s.replace("{", "").replace("}", "")
+    return s.strip()
+
+
 # ================= GEMINI RETRY + FALLBACK HELPER =================
 def _is_transient_overload(err: Exception) -> bool:
     s = str(err).upper()
@@ -116,7 +136,7 @@ async def generate_with_retry(contents, config, retries: int = 6):
     raise last_err
 
 
-# ================= VISUAL SOLUTION IMAGE GENERATOR =================
+# ================= ALWAYS-ON VISUAL SOLUTION IMAGE GENERATOR =================
 def _load_font(size: int, bold: bool = False):
     candidates = [
         "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf" if bold else "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
@@ -132,63 +152,69 @@ def _load_font(size: int, bold: bool = False):
 
 
 def _render_unit_circle_plot_bytes() -> bytes:
-    fig, ax = plt.subplots(figsize=(5.4, 5.4), dpi=160)
+    fig, ax = plt.subplots(figsize=(4.8, 4.8), dpi=120)
     ax.set_aspect("equal")
 
     angles = [i * 2 * math.pi / 360 for i in range(361)]
-    ax.plot([math.cos(a) for a in angles], [math.sin(a) for a in angles], color="#2563EB", linewidth=2.2)
+    ax.plot([math.cos(a) for a in angles], [math.sin(a) for a in angles], color="#38BDF8", linewidth=2.2)
 
     ax.axhline(0, color="#64748B", linewidth=1)
     ax.axvline(0, color="#64748B", linewidth=1)
 
     y_val = math.sqrt(3) / 2
-    ax.scatter([0, 1, 0.5, 0.5], [0, 0, y_val, -y_val], color="#DC2626", zorder=5)
-    ax.plot([0, 1], [0, 0], linestyle="--", color="#0F172A", linewidth=1.3)
-    ax.plot([0, 0.5], [0, y_val], color="#059669", linewidth=1.6)
-    ax.plot([0, 0.5], [0, -y_val], color="#D97706", linewidth=1.6)
-    ax.plot([0.5, 0.5], [-y_val, y_val], linestyle=":", color="#475569", linewidth=1.3)
+    ax.scatter([0, 1, 0.5, 0.5], [0, 0, y_val, -y_val], color="#F87171", zorder=5)
+    ax.plot([0, 1], [0, 0], linestyle="--", color="#E2E8F0", linewidth=1.2)
+    ax.plot([0, 0.5], [0, y_val], color="#34D399", linewidth=1.6)
+    ax.plot([0, 0.5], [0, -y_val], color="#FBBF24", linewidth=1.6)
+    ax.plot([0.5, 0.5], [-y_val, y_val], linestyle=":", color="#94A3B8", linewidth=1.2)
 
-    ax.text(0.04, -0.14, "Q(0, 0)", fontsize=10, fontweight="bold", color="#0F172A")
-    ax.text(1.04, 0.04, "P(1, 0)", fontsize=10, fontweight="bold", color="#0F172A")
-    ax.text(0.55, y_val + 0.05, "R₁(1/2, +√3/2)\nθ = +π/3", fontsize=9, color="#059669")
-    ax.text(0.55, -y_val - 0.20, "R₂(1/2, -√3/2)\nθ = -π/3", fontsize=9, color="#D97706")
+    ax.text(0.04, -0.15, "Q(0,0)", fontsize=9.5, fontweight="bold", color="#F8FAFC")
+    ax.text(1.04, 0.04, "P(1,0)", fontsize=9.5, fontweight="bold", color="#F8FAFC")
+    ax.text(0.55, y_val + 0.05, "R1(1/2, +√3/2)\nθ = +π/3", fontsize=8.5, color="#34D399")
+    ax.text(0.55, -y_val - 0.21, "R2(1/2, -√3/2)\nθ = -π/3", fontsize=8.5, color="#FBBF24")
 
-    ax.set_xlim(-1.35, 1.52)
+    ax.set_facecolor("#1E293B")
+    fig.patch.set_facecolor("#1E293B")
+    ax.set_xlim(-1.35, 1.55)
     ax.set_ylim(-1.35, 1.35)
-    ax.set_title("Unit Circle: x = cos(θ) = 1/2  ⇒  θ = ±π/3 + 2πk", fontsize=10.5, pad=10)
-    ax.grid(True, linestyle="--", alpha=0.35)
+    ax.set_title("Unit Circle: x = 1/2  ⇒  θ = ±π/3 + 2πk", fontsize=10, color="#F8FAFC", pad=8)
+    ax.tick_params(colors="#CBD5E1", labelsize=8)
+    for spine in ax.spines.values():
+        spine.set_color("#475569")
+    ax.grid(True, linestyle="--", alpha=0.25, color="#94A3B8")
 
     buf = io.BytesIO()
     plt.tight_layout()
-    plt.savefig(buf, format="png")
+    plt.savefig(buf, format="png", facecolor=fig.get_facecolor())
     plt.close(fig)
     buf.seek(0)
     return buf.read()
 
 
 def build_solution_image(solution_text: str, problem_context: str) -> bytes | None:
-    """Creates a clean visual solution sheet image (with diagram if applicable + step-by-step summary)."""
+    """Always builds a clean visual solution sheet image for every SAT solution."""
     try:
-        width = 1000
+        width = 960
         bg_color = (15, 23, 42)
         card_color = (30, 41, 59)
         accent_color = (56, 189, 248)
+        green_color = (52, 211, 153)
         text_color = (241, 245, 249)
         muted_color = (148, 163, 184)
 
-        font_title = _load_font(28, bold=True)
+        font_title = _load_font(25, bold=True)
         font_sub = _load_font(18, bold=True)
-        font_body = _load_font(18, bold=False)
+        font_body = _load_font(17, bold=False)
 
         cleaned_lines = []
-        for raw_line in (solution_text or "").splitlines():
+        for raw_line in clean_math_text(solution_text).splitlines():
             line = raw_line.replace("**", "").replace("*", "").replace("`", "").strip()
             if not line:
                 continue
-            wrapped = textwrap.wrap(line, width=82)
-            cleaned_lines.extend(wrapped)
+            cleaned_lines.extend(textwrap.wrap(line, width=80))
 
-        display_lines = cleaned_lines[:24]
+        # Keep concise key lines so image renders fast and looks crisp
+        display_lines = cleaned_lines[:18] if cleaned_lines else ["Step-by-step SAT solution ready."]
 
         combined_ctx = f"{problem_context}\n{solution_text}".lower()
         has_diagram = any(k in combined_ctx for k in ("unit circle", "radians", "pqr", "cos", "sin", "angle", "circle"))
@@ -197,36 +223,43 @@ def build_solution_image(solution_text: str, problem_context: str) -> bytes | No
         if has_diagram:
             diag_bytes = _render_unit_circle_plot_bytes()
             diagram_img = Image.open(io.BytesIO(diag_bytes)).convert("RGBA")
-            diagram_img = diagram_img.resize((440, 440), Image.Resampling.LANCZOS)
+            diagram_img = diagram_img.resize((380, 380), Image.Resampling.LANCZOS)
 
-        text_block_h = len(display_lines) * 26 + 40
-        diag_block_h = (diagram_img.height + 36) if diagram_img else 0
-        total_h = 115 + diag_block_h + text_block_h + 40
+        line_h = 25
+        text_block_h = len(display_lines) * line_h + 48
+        diag_block_h = (diagram_img.height + 28) if diagram_img else 0
+        total_h = 104 + diag_block_h + text_block_h + 44
 
         img = Image.new("RGBA", (width, total_h), bg_color)
         draw = ImageDraw.Draw(img)
 
-        draw.rounded_rectangle([24, 20, width - 24, 86], radius=14, fill=card_color, outline=accent_color, width=2)
-        draw.text((44, 36), "SAT 800 LEAGUE — VISUAL SOLUTION & STEPS", font=font_title, fill=accent_color)
+        draw.rounded_rectangle([20, 18, width - 20, 78], radius=12, fill=card_color, outline=accent_color, width=2)
+        draw.text((38, 34), "SAT 800 LEAGUE — VISUAL SOLUTION & STEPS", font=font_title, fill=accent_color)
 
-        y_cursor = 104
+        y_cursor = 92
 
         if diagram_img:
-            draw.rounded_rectangle([24, y_cursor, width - 24, y_cursor + diag_block_h], radius=14, fill=card_color)
+            draw.rounded_rectangle([20, y_cursor, width - 20, y_cursor + diag_block_h], radius=12, fill=card_color)
             x_center = (width - diagram_img.width) // 2
-            img.paste(diagram_img, (x_center, y_cursor + 18), diagram_img)
-            y_cursor += diag_block_h + 18
+            img.paste(diagram_img, (x_center, y_cursor + 14), diagram_img)
+            y_cursor += diag_block_h + 14
 
-        draw.rounded_rectangle([24, y_cursor, width - 24, y_cursor + text_block_h], radius=14, fill=card_color)
-        draw.text((44, y_cursor + 14), "Step-by-Step Breakdown:", font=font_sub, fill=accent_color)
+        draw.rounded_rectangle([20, y_cursor, width - 20, y_cursor + text_block_h], radius=12, fill=card_color)
+        draw.text((38, y_cursor + 12), "Key Steps & Answer:", font=font_sub, fill=accent_color)
 
-        ty = y_cursor + 44
+        ty = y_cursor + 38
         for line in display_lines:
-            color = accent_color if ("final answer" in line.lower() or "choice" in line.lower() or line.startswith(("1.", "2.", "3.", "4."))) else text_color
-            draw.text((44, ty), line, font=font_body, fill=color)
-            ty += 26
+            low = line.lower()
+            if "final answer" in low or "correct answer" in low:
+                col = green_color
+            elif low.startswith(("1.", "2.", "3.", "4.", "step", "choice", "option")):
+                col = accent_color
+            else:
+                col = text_color
+            draw.text((38, ty), line, font=font_body, fill=col)
+            ty += line_h
 
-        draw.text((44, total_h - 30), "SAT 800 AI Support • Step-by-Step Visual Guide", font=_load_font(15), fill=muted_color)
+        draw.text((38, total_h - 28), "SAT 800 AI Support • Step-by-Step Visual Guide", font=_load_font(14), fill=muted_color)
 
         out_buf = io.BytesIO()
         img.convert("RGB").save(out_buf, format="PNG", optimize=True)
@@ -291,19 +324,18 @@ async def github_list_files() -> list[str]:
 
 # ================= STUDENT AI TUTOR (100% ENGLISH) =================
 STUDENT_SYSTEM_PROMPT = """You are an elite SAT Math & English Support Tutor for 'SAT 800 League'.
-Your job is to help students understand SAT problems they send as images or text.
+Your job is to solve EVERY SAT question (Math, Reading, Writing, geometry, trigonometry, algebra, word problems) accurately and clearly.
 
 STRICT RULES:
-1. ALWAYS respond 100% in clear, encouraging, academic ENGLISH — even if the student writes in Uzbek, Russian, or any other language.
-2. NEVER output raw LaTeX like $...$, $$...$$, \\frac{...}{...}, \\text{...}, or \\div. Write clean, readable plain math using Unicode symbols (², ³, √, π, ±, ≠, ≤, ≥, ×, /) so Telegram renders every character cleanly.
-3. Carefully check every arithmetic step and every answer choice (A, B, C, D) before choosing the final answer. Never guess or contradict your own algebra.
-4. Structure every solution cleanly:
-   - **Problem Overview**
-   - **Step-by-Step Solution**
-   - **Choice Check (A, B, C, D)**
+1. ALWAYS respond 100% in clear, concise, encouraging academic ENGLISH — even if the user writes in Uzbek, Russian, or any other language.
+2. NEVER write LaTeX commands like $, $$, \\frac, \\pm, \\pi, \\text, \\div, or \\circ. Always write plain readable math using ±, π, √, ², ×, /.
+3. Before stating the final answer, check EVERY option (A, B, C, D) carefully with exact arithmetic so your final letter/value is 100% consistent with your steps.
+4. Keep the structure clear and easy to scan:
+   - **Solution Steps**
+   - **Checking Choices**
    - **Final Answer**
    - **SAT Tip**
-5. If a message is unrelated to SAT or studying, politely decline in English and offer help with SAT prep."""
+5. Always answer any SAT/study question or follow-up helpfully."""
 
 
 async def handle_student_message(event, sender):
@@ -331,7 +363,7 @@ async def handle_student_message(event, sender):
     async with tg_client.action(event.chat_id, "typing"):
         contents = []
         past = conn.execute(
-            "SELECT role, content FROM chat_history WHERE user_id=? ORDER BY id DESC LIMIT 6", (uid,)
+            "SELECT role, content FROM chat_history WHERE user_id=? ORDER BY id DESC LIMIT 4", (uid,)
         ).fetchall()
         for row in reversed(past):
             contents.append(types.Content(role=row["role"], parts=[types.Part.from_text(text=row["content"])]))
@@ -344,7 +376,7 @@ async def handle_student_message(event, sender):
             if not user_log_text:
                 user_log_text = "[Sent an SAT question image]"
 
-        prompt_text = event.raw_text.strip() if event.raw_text else "Please solve this SAT problem step-by-step in full detail in English."
+        prompt_text = event.raw_text.strip() if event.raw_text else "Solve this SAT question step-by-step and state the exact final answer clearly."
         user_parts.append(types.Part.from_text(text=prompt_text))
         contents.append(types.Content(role="user", parts=user_parts))
 
@@ -353,10 +385,11 @@ async def handle_student_message(event, sender):
                 contents=contents,
                 config=types.GenerateContentConfig(
                     system_instruction=STUDENT_SYSTEM_PROMPT,
-                    temperature=0.2,
+                    temperature=0.1,
                 ),
             )
-            reply_text = response.text or "Could you please send a clearer photo of the SAT question?"
+            raw_reply = response.text or "Could you please send a clearer photo of the SAT question?"
+            reply_text = clean_math_text(raw_reply)
         except Exception as e:
             log.exception("Gemini student error")
             reply_text = f"⚠️ Temporary high demand on the AI service. Please try again in a moment. ({type(e).__name__})"
@@ -610,7 +643,7 @@ async def handle_admin_message(event):
             return
 
         # 5. GENERAL CHAT
-        await event.reply(route.get("reply", "Ready! Send me an SAT question, a PDF guide, or ask for statistics."))
+        await event.reply(clean_math_text(route.get("reply", "Ready! Send me an SAT question, a PDF guide, or ask for statistics.")))
 
 
 # ================= TELEGRAM EVENT ROUTER =================
