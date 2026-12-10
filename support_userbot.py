@@ -26,6 +26,14 @@ from telethon.sessions import StringSession
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("sat_support")
 
+
+def _clean_repo_slug(raw_repo: str) -> str:
+    s = (raw_repo or "").strip()
+    s = re.sub(r"\[[^\]]*\]\([^)]*\)", "", s)
+    s = s.replace("https://github.com/", "").replace("http://github.com/", "").strip("/")
+    return s or "isaqjonovabdulloh2-stack/satlanguage"
+
+
 # ================= ENVIRONMENT VARIABLES =================
 API_ID = int(os.getenv("API_ID", "0"))
 API_HASH = os.getenv("API_HASH", "")
@@ -35,12 +43,12 @@ MODEL_NAME = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
 FALLBACK_MODEL = os.getenv("GEMINI_FALLBACK_MODEL", "gemini-2.5-flash")
 
 # GitHub Integration (for modifying isaqjonovabdulloh2-stack/satlanguage directly)
-GITHUB_TOKEN = os.getenv("GITHUB_TOKEN", "")
-GITHUB_REPO = os.getenv("GITHUB_REPO", "isaqjonovabdulloh2-stack/satlanguage")
-GITHUB_BRANCH = os.getenv("GITHUB_BRANCH", "main")
+GITHUB_TOKEN = os.getenv("GITHUB_TOKEN", "").strip()
+GITHUB_REPO = _clean_repo_slug(os.getenv("GITHUB_REPO", "isaqjonovabdulloh2-stack/satlanguage"))
+GITHUB_BRANCH = os.getenv("GITHUB_BRANCH", "main").strip() or "main"
 
 # Main SAT Bot username (e.g. @sat800league_bot) to forward /add and /post_now
-MAIN_BOT_USERNAME = os.getenv("MAIN_BOT_USERNAME", "")
+MAIN_BOT_USERNAME = os.getenv("MAIN_BOT_USERNAME", "").strip()
 
 # Admin IDs (comma-separated Telegram user IDs)
 ADMIN_IDS = {int(x.strip()) for x in os.getenv("ADMIN_IDS", "").split(",") if x.strip().isdigit()}
@@ -290,7 +298,8 @@ def build_solution_image(solution_text: str, problem_context: str) -> bytes | No
 
 # ================= GITHUB API HELPERS =================
 async def github_get_file(file_path: str) -> tuple[str, str]:
-    url = f"[https://api.github.com/repos/](https://api.github.com/repos/){GITHUB_REPO}/contents/{file_path}?ref={GITHUB_BRANCH}"
+    clean_path = file_path.strip().lstrip("/")
+    url = "[https://api.github.com/repos/](https://api.github.com/repos/)" + GITHUB_REPO + "/contents/" + clean_path + "?ref=" + GITHUB_BRANCH
     headers = {
         "Authorization": f"Bearer {GITHUB_TOKEN}",
         "Accept": "application/vnd.github+json",
@@ -299,14 +308,15 @@ async def github_get_file(file_path: str) -> tuple[str, str]:
         async with session.get(url, headers=headers) as resp:
             if resp.status != 200:
                 err = await resp.text()
-                raise RuntimeError(f"GitHub GET {file_path} failed ({resp.status}): {err}")
+                raise RuntimeError(f"GitHub GET {clean_path} failed ({resp.status}): {err}")
             data = await resp.json()
             content = base64.b64decode(data["content"]).decode("utf-8")
             return content, data["sha"]
 
 
 async def github_update_file(file_path: str, new_content: str, sha: str, commit_msg: str) -> str:
-    url = f"[https://api.github.com/repos/](https://api.github.com/repos/){GITHUB_REPO}/contents/{file_path}"
+    clean_path = file_path.strip().lstrip("/")
+    url = "[https://api.github.com/repos/](https://api.github.com/repos/)" + GITHUB_REPO + "/contents/" + clean_path
     headers = {
         "Authorization": f"Bearer {GITHUB_TOKEN}",
         "Accept": "application/vnd.github+json",
@@ -321,23 +331,31 @@ async def github_update_file(file_path: str, new_content: str, sha: str, commit_
         async with session.put(url, headers=headers, json=payload) as resp:
             if resp.status not in (200, 201):
                 err = await resp.text()
-                raise RuntimeError(f"GitHub PUT {file_path} failed ({resp.status}): {err}")
+                raise RuntimeError(f"GitHub PUT {clean_path} failed ({resp.status}): {err}")
             data = await resp.json()
             return data["commit"]["html_url"]
 
 
 async def github_list_files() -> list[str]:
-    url = f"[https://api.github.com/repos/](https://api.github.com/repos/){GITHUB_REPO}/git/trees/{GITHUB_BRANCH}?recursive=1"
+    default_files = ["bot.py", "db.py", "config.py", "scoring.py", "card.py", "requirements.txt"]
+    if not GITHUB_TOKEN:
+        return default_files
+    url = "[https://api.github.com/repos/](https://api.github.com/repos/)" + GITHUB_REPO + "/git/trees/" + GITHUB_BRANCH + "?recursive=1"
     headers = {
         "Authorization": f"Bearer {GITHUB_TOKEN}",
         "Accept": "application/vnd.github+json",
     }
-    async with aiohttp.ClientSession() as session:
-        async with session.get(url, headers=headers) as resp:
-            if resp.status != 200:
-                return ["bot.py", "db.py", "config.py", "scoring.py", "card.py", "requirements.txt"]
-            data = await resp.json()
-            return [item["path"] for item in data.get("tree", []) if item["type"] == "blob"]
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.get(url, headers=headers) as resp:
+                if resp.status != 200:
+                    return default_files
+                data = await resp.json()
+                files = [item["path"] for item in data.get("tree", []) if item.get("type") == "blob"]
+                return files or default_files
+    except Exception:
+        log.exception("github_list_files failed, using defaults")
+        return default_files
 
 
 # ================= STUDENT AI TUTOR (100% ENGLISH) =================
@@ -472,7 +490,7 @@ async def fetch_main_bot_queue_status() -> str:
 def _build_router_prompt() -> str:
     today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     tomorrow_str = (datetime.now(timezone.utc) + timedelta(days=1)).strftime("%Y-%m-%d")
-    return f"""You are the AI Lead Developer & Manager for the 'SAT 800 League' Telegram bot (GitHub repo: isaqjonovabdulloh2-stack/satlanguage).
+    return f"""You are the AI Lead Developer & Manager for the 'SAT 800 League' Telegram bot (GitHub repo: {GITHUB_REPO}).
 You receive commands, images, or PDF documents from the Admin (in Uzbek, Russian, or English).
 Always respond to the Admin in clear, professional ENGLISH.
 Current UTC date: {today_str} (Tomorrow UTC: {tomorrow_str}).
@@ -499,7 +517,7 @@ Guidelines:
 - Choose "chat" for general questions or follow-ups."""
 
 
-CODE_EDITOR_PROMPT = """You are an expert Python & aiogram 3 developer modifying a file in the GitHub repository `isaqjonovabdulloh2-stack/satlanguage`.
+CODE_EDITOR_PROMPT = """You are an expert Python & aiogram 3 developer modifying a file in the GitHub repository.
 You will be given:
 1. The current full source code of the target file.
 2. The Admin's instruction (and optionally an attached PDF or image specification).
@@ -543,7 +561,7 @@ async def handle_admin_message(event):
             img_bytes = await event.download_media(bytes)
             media_part = types.Part.from_bytes(data=img_bytes, mime_type="image/jpeg")
 
-        repo_files = await github_list_files() if GITHUB_TOKEN else ["bot.py", "db.py", "config.py"]
+        repo_files = await github_list_files()
 
         router_contents = []
         if media_part:
@@ -574,17 +592,14 @@ async def handle_admin_message(event):
 
         intent = route.get("intent", "chat")
 
-        # 1. SHOW STATS
         if intent == "show_stats":
             await event.reply(generate_stats_report())
             return
 
-        # 2. CHECK POSTED / QUEUED QUESTIONS ON MAIN BOT
         if intent == "check_posted_questions":
             await event.reply(await fetch_main_bot_queue_status())
             return
 
-        # 3. ADD SAT QUESTION TO MAIN BOT
         if intent == "add_sat_question":
             if not MAIN_BOT_USERNAME:
                 await event.reply("⚠️ `MAIN_BOT_USERNAME` is not set in Render environment variables.")
@@ -612,7 +627,6 @@ async def handle_admin_message(event):
             )
             return
 
-        # 4. PUBLISH / OPEN QUEUED QUESTION IMMEDIATELY ON MAIN BOT
         if intent == "publish_question":
             if not MAIN_BOT_USERNAME:
                 await event.reply("⚠️ `MAIN_BOT_USERNAME` is not set in Render environment variables.")
@@ -632,7 +646,6 @@ async def handle_admin_message(event):
             await event.reply(f"⚠️ Checked {MAIN_BOT_USERNAME} queue, please send `/post_now ID` directly if needed.")
             return
 
-        # 5. EDIT GITHUB CODE DIRECTLY
         if intent == "edit_github_code":
             if not GITHUB_TOKEN:
                 await event.reply("⚠️ `GITHUB_TOKEN` is missing in Render environment variables. Cannot push code changes.")
@@ -688,7 +701,6 @@ async def handle_admin_message(event):
                 await status_msg.edit(f"❌ **Failed to update GitHub:**\n`{e}`")
             return
 
-        # 6. GENERAL CHAT
         await event.reply(clean_math_text(route.get("reply", "Ready! Send me an SAT question, a PDF guide, or ask for statistics.")))
 
 
@@ -699,10 +711,17 @@ async def on_private_message(event):
     if not sender or getattr(sender, "bot", False):
         return
 
-    if sender.id in ADMIN_IDS:
-        await handle_admin_message(event)
-    else:
-        await handle_student_message(event, sender)
+    try:
+        if sender.id in ADMIN_IDS:
+            await handle_admin_message(event)
+        else:
+            await handle_student_message(event, sender)
+    except Exception:
+        log.exception("Unhandled exception in on_private_message")
+        try:
+            await event.reply("⚠️ Temporary error processing your message. Please try again.")
+        except Exception:
+            pass
 
 
 # ================= RENDER KEEP-ALIVE & AUTO BACKUP (SAVED MESSAGES ONLY) =================
