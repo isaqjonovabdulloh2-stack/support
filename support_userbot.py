@@ -8,18 +8,17 @@ import os
 import re
 import sqlite3
 import tempfile
-import textwrap
 import time
 from datetime import datetime, timedelta, timezone
 
 import aiohttp
 from aiohttp import web
+from fpdf import FPDF
 from google import genai
 from google.genai import types
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
-from PIL import Image, ImageDraw, ImageFont
 from telethon import TelegramClient, events
 from telethon.sessions import StringSession
 
@@ -103,6 +102,39 @@ def clean_math_text(text: str) -> str:
     s = re.sub(r"\\text\s*\{([^{}]+)\}", r"\1", s)
     s = s.replace("{", "").replace("}", "")
     return s.strip()
+
+
+def _pdf_ascii_safe(text: str) -> str:
+    replacements = {
+        "±": "+/-",
+        "∓": "-/+",
+        "π": "pi",
+        "θ": "theta",
+        "α": "alpha",
+        "β": "beta",
+        "√": "sqrt",
+        "×": "x",
+        "·": "*",
+        "≤": "<=",
+        "≥": ">=",
+        "≠": "!=",
+        "≈": "~=",
+        "→": "->",
+        "⇒": "=>",
+        "²": "^2",
+        "³": "^3",
+        "₁": "_1",
+        "₂": "_2",
+        "—": "-",
+        "–": "-",
+        "“": '"',
+        "”": '"',
+        "’": "'",
+    }
+    s = clean_math_text(text)
+    for k, v in replacements.items():
+        s = s.replace(k, v)
+    return s.encode("latin-1", errors="replace").decode("latin-1")
 
 
 def parse_json_safely(raw_text: str) -> dict | None:
@@ -197,137 +229,102 @@ async def generate_with_retry(contents, config, retries: int = 6):
     raise last_err
 
 
-# ================= VISUAL SOLUTION IMAGE GENERATOR =================
-def _load_font(size: int, bold: bool = False):
-    candidates = [
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf" if bold else "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-        "C:/Windows/Fonts/arialbd.ttf" if bold else "C:/Windows/Fonts/arial.ttf",
-    ]
-    for path in candidates:
-        if os.path.exists(path):
-            try:
-                return ImageFont.truetype(path, size=size)
-            except Exception:
-                pass
-    return ImageFont.load_default()
-
-
-def _render_unit_circle_plot_bytes() -> bytes:
-    fig, ax = plt.subplots(figsize=(4.8, 4.8), dpi=120)
-    ax.set_aspect("equal")
-
-    angles = [i * 2 * math.pi / 360 for i in range(361)]
-    ax.plot([math.cos(a) for a in angles], [math.sin(a) for a in angles], color="#38BDF8", linewidth=2.2)
-
-    ax.axhline(0, color="#64748B", linewidth=1)
-    ax.axvline(0, color="#64748B", linewidth=1)
-
-    y_val = math.sqrt(3) / 2
-    ax.scatter([0, 1, 0.5, 0.5], [0, 0, y_val, -y_val], color="#F87171", zorder=5)
-    ax.plot([0, 1], [0, 0], linestyle="--", color="#E2E8F0", linewidth=1.2)
-    ax.plot([0, 0.5], [0, y_val], color="#34D399", linewidth=1.6)
-    ax.plot([0, 0.5], [0, -y_val], color="#FBBF24", linewidth=1.6)
-    ax.plot([0.5, 0.5], [-y_val, y_val], linestyle=":", color="#94A3B8", linewidth=1.2)
-
-    ax.text(0.04, -0.15, "Q(0,0)", fontsize=9.5, fontweight="bold", color="#F8FAFC")
-    ax.text(1.04, 0.04, "P(1,0)", fontsize=9.5, fontweight="bold", color="#F8FAFC")
-    ax.text(0.55, y_val + 0.05, "R1(1/2, +√3/2)\nθ = +π/3", fontsize=8.5, color="#34D399")
-    ax.text(0.55, -y_val - 0.21, "R2(1/2, -√3/2)\nθ = -π/3", fontsize=8.5, color="#FBBF24")
-
-    ax.set_facecolor("#1E293B")
-    fig.patch.set_facecolor("#1E293B")
-    ax.set_xlim(-1.35, 1.55)
-    ax.set_ylim(-1.35, 1.35)
-    ax.set_title("Unit Circle: x = 1/2  ⇒  θ = ±π/3 + 2πk", fontsize=10, color="#F8FAFC", pad=8)
-    ax.tick_params(colors="#CBD5E1", labelsize=8)
-    for spine in ax.spines.values():
-        spine.set_color("#475569")
-    ax.grid(True, linestyle="--", alpha=0.25, color="#94A3B8")
-
-    buf = io.BytesIO()
-    plt.tight_layout()
-    plt.savefig(buf, format="png", facecolor=fig.get_facecolor())
-    plt.close(fig)
-    buf.seek(0)
-    return buf.read()
-
-
-def build_solution_image(solution_text: str, problem_context: str) -> bytes | None:
-    """Builds a clean visual solution sheet image for SAT solutions."""
+# ================= PDF SOLUTION GENERATOR =================
+def _render_unit_circle_plot_path() -> str | None:
     try:
-        width = 960
-        bg_color = (15, 23, 42)
-        card_color = (30, 41, 59)
-        accent_color = (56, 189, 248)
-        green_color = (52, 211, 153)
-        text_color = (241, 245, 249)
-        muted_color = (148, 163, 184)
+        fig, ax = plt.subplots(figsize=(4.6, 4.6), dpi=130)
+        ax.set_aspect("equal")
 
-        font_title = _load_font(25, bold=True)
-        font_sub = _load_font(18, bold=True)
-        font_body = _load_font(17, bold=False)
+        angles = [i * 2 * math.pi / 360 for i in range(361)]
+        ax.plot([math.cos(a) for a in angles], [math.sin(a) for a in angles], color="#2563EB", linewidth=2.0)
 
-        cleaned_lines = []
+        ax.axhline(0, color="#64748B", linewidth=1)
+        ax.axvline(0, color="#64748B", linewidth=1)
+
+        y_val = math.sqrt(3) / 2
+        ax.scatter([0, 1, 0.5, 0.5], [0, 0, y_val, -y_val], color="#DC2626", zorder=5)
+        ax.plot([0, 1], [0, 0], linestyle="--", color="#0F172A", linewidth=1.2)
+        ax.plot([0, 0.5], [0, y_val], color="#059669", linewidth=1.5)
+        ax.plot([0, 0.5], [0, -y_val], color="#D97706", linewidth=1.5)
+        ax.plot([0.5, 0.5], [-y_val, y_val], linestyle=":", color="#475569", linewidth=1.2)
+
+        ax.text(0.04, -0.15, "Q(0,0)", fontsize=9, fontweight="bold", color="#0F172A")
+        ax.text(1.04, 0.04, "P(1,0)", fontsize=9, fontweight="bold", color="#0F172A")
+        ax.text(0.55, y_val + 0.05, "R1(1/2, +sqrt(3)/2)\ntheta = +pi/3", fontsize=8, color="#059669")
+        ax.text(0.55, -y_val - 0.21, "R2(1/2, -sqrt(3)/2)\ntheta = -pi/3", fontsize=8, color="#D97706")
+
+        ax.set_xlim(-1.35, 1.58)
+        ax.set_ylim(-1.35, 1.35)
+        ax.set_title("Unit Circle: cos(theta) = 1/2  =>  theta = +/- pi/3 + 2*pi*k", fontsize=9.5, pad=8)
+        ax.grid(True, linestyle="--", alpha=0.3)
+
+        tmp_img = tempfile.NamedTemporaryFile(suffix=".png", delete=False)
+        tmp_img_path = tmp_img.name
+        tmp_img.close()
+        plt.tight_layout()
+        plt.savefig(tmp_img_path, format="png")
+        plt.close(fig)
+        return tmp_img_path
+    except Exception:
+        log.exception("Failed to render unit circle diagram for PDF")
+        return None
+
+
+def build_solution_pdf(solution_text: str, problem_context: str) -> bytes | None:
+    """Generates a clean PDF file containing step-by-step SAT solution and diagram when applicable."""
+    diag_path = None
+    try:
+        pdf = FPDF(orientation="P", unit="mm", format="A4")
+        pdf.set_auto_page_break(auto=True, margin=15)
+        pdf.add_page()
+
+        pdf.set_fill_color(15, 23, 42)
+        pdf.set_text_color(255, 255, 255)
+        pdf.set_font("Helvetica", "B", 15)
+        pdf.cell(0, 12, _pdf_ascii_safe("SAT 800 LEAGUE - STEP-BY-STEP SOLUTION"), ln=True, align="C", fill=True)
+        pdf.ln(4)
+
+        combined_ctx = f"{problem_context}\n{solution_text}".lower()
+        if any(k in combined_ctx for k in ("unit circle", "radians", "pqr", "cos", "sin", "angle", "circle")):
+            diag_path = _render_unit_circle_plot_path()
+            if diag_path and os.path.exists(diag_path):
+                x_pos = (210 - 95) / 2
+                pdf.image(diag_path, x=x_pos, w=95)
+                pdf.ln(4)
+
+        pdf.set_text_color(15, 23, 42)
         for raw_line in clean_math_text(solution_text).splitlines():
             line = raw_line.replace("**", "").replace("*", "").replace("`", "").strip()
             if not line:
+                pdf.ln(2)
                 continue
-            cleaned_lines.extend(textwrap.wrap(line, width=80))
-
-        display_lines = cleaned_lines[:18] if cleaned_lines else ["Step-by-step SAT solution ready."]
-
-        combined_ctx = f"{problem_context}\n{solution_text}".lower()
-        has_diagram = any(k in combined_ctx for k in ("unit circle", "radians", "pqr", "cos", "sin", "angle", "circle"))
-
-        diagram_img = None
-        if has_diagram:
-            diag_bytes = _render_unit_circle_plot_bytes()
-            diagram_img = Image.open(io.BytesIO(diag_bytes)).convert("RGBA")
-            diagram_img = diagram_img.resize((380, 380), Image.Resampling.LANCZOS)
-
-        line_h = 25
-        text_block_h = len(display_lines) * line_h + 48
-        diag_block_h = (diagram_img.height + 28) if diagram_img else 0
-        total_h = 104 + diag_block_h + text_block_h + 44
-
-        img = Image.new("RGBA", (width, total_h), bg_color)
-        draw = ImageDraw.Draw(img)
-
-        draw.rounded_rectangle([20, 18, width - 20, 78], radius=12, fill=card_color, outline=accent_color, width=2)
-        draw.text((38, 34), "SAT 800 LEAGUE — VISUAL SOLUTION & STEPS", font=font_title, fill=accent_color)
-
-        y_cursor = 92
-
-        if diagram_img:
-            draw.rounded_rectangle([20, y_cursor, width - 20, y_cursor + diag_block_h], radius=12, fill=card_color)
-            x_center = (width - diagram_img.width) // 2
-            img.paste(diagram_img, (x_center, y_cursor + 14), diagram_img)
-            y_cursor += diag_block_h + 14
-
-        draw.rounded_rectangle([20, y_cursor, width - 20, y_cursor + text_block_h], radius=12, fill=card_color)
-        draw.text((38, y_cursor + 12), "Key Steps & Answer:", font=font_sub, fill=accent_color)
-
-        ty = y_cursor + 38
-        for line in display_lines:
-            low = line.lower()
-            if "final answer" in low or "correct answer" in low:
-                col = green_color
-            elif low.startswith(("1.", "2.", "3.", "4.", "step", "choice", "option")):
-                col = accent_color
+            safe_line = _pdf_ascii_safe(line)
+            is_heading = (
+                line.endswith(":")
+                or any(k in line.lower() for k in ("solution steps", "checking choices", "final answer", "sat tip", "problem overview"))
+            )
+            if is_heading:
+                pdf.set_font("Helvetica", "B", 11.5)
+                pdf.set_text_color(3, 105, 161)
+                pdf.multi_cell(0, 6.5, safe_line)
+                pdf.set_text_color(15, 23, 42)
             else:
-                col = text_color
-            draw.text((38, ty), line, font=font_body, fill=col)
-            ty += line_h
+                pdf.set_font("Helvetica", "", 10.5)
+                pdf.multi_cell(0, 6, safe_line)
 
-        draw.text((38, total_h - 28), "SAT 800 AI Support • Step-by-Step Visual Guide", font=_load_font(14), fill=muted_color)
-
-        out_buf = io.BytesIO()
-        img.convert("RGB").save(out_buf, format="PNG", optimize=True)
-        out_buf.seek(0)
-        return out_buf.read()
+        pdf_out = pdf.output(dest="S")
+        if isinstance(pdf_out, (bytes, bytearray)):
+            return bytes(pdf_out)
+        return pdf_out.encode("latin-1")
     except Exception:
-        log.exception("Failed to build visual solution image")
+        log.exception("Failed to build solution PDF")
         return None
+    finally:
+        if diag_path and os.path.exists(diag_path):
+            try:
+                os.remove(diag_path)
+            except Exception:
+                pass
 
 
 # ================= GITHUB API HELPERS =================
@@ -406,77 +403,6 @@ STRICT RULES:
    - **Final Answer**
    - **SAT Tip**
 5. Always answer any SAT/study question or follow-up helpfully."""
-
-
-async def handle_student_message(event, sender):
-    uid = sender.id
-    full_name = f"{sender.first_name or ''} {sender.last_name or ''}".strip() or "Unknown"
-    username = sender.username or ""
-    now_ts = time.time()
-    has_photo = bool(event.photo)
-
-    conn.execute("""
-        INSERT INTO students(user_id, full_name, username, msg_count, photo_count, first_seen, last_seen)
-        VALUES(?, ?, ?, 1, ?, ?, ?)
-        ON CONFLICT(user_id) DO UPDATE SET
-            full_name=excluded.full_name,
-            username=excluded.username,
-            msg_count=students.msg_count + 1,
-            photo_count=students.photo_count + excluded.photo_count,
-            last_seen=excluded.last_seen
-    """, (uid, full_name, username, 1 if has_photo else 0, now_ts, now_ts))
-
-    if not ai_client:
-        await event.reply("⚠️ AI Support is temporarily offline (GEMINI_API_KEY missing).")
-        return
-
-    async with tg_client.action(event.chat_id, "typing"):
-        contents = []
-        past = conn.execute(
-            "SELECT role, content FROM chat_history WHERE user_id=? ORDER BY id DESC LIMIT 4", (uid,)
-        ).fetchall()
-        for row in reversed(past):
-            contents.append(types.Content(role=row["role"], parts=[types.Part.from_text(text=row["content"])]))
-
-        user_parts = []
-        user_log_text = event.raw_text or ""
-        if has_photo:
-            img_bytes = await event.download_media(bytes)
-            user_parts.append(types.Part.from_bytes(data=img_bytes, mime_type="image/jpeg"))
-            if not user_log_text:
-                user_log_text = "[Sent an SAT question image]"
-
-        prompt_text = event.raw_text.strip() if event.raw_text else "Solve this SAT question step-by-step and state the exact final answer clearly."
-        user_parts.append(types.Part.from_text(text=prompt_text))
-        contents.append(types.Content(role="user", parts=user_parts))
-
-        try:
-            response = await generate_with_retry(
-                contents=contents,
-                config=types.GenerateContentConfig(
-                    system_instruction=STUDENT_SYSTEM_PROMPT,
-                    temperature=0.1,
-                ),
-            )
-            raw_reply = response.text or "Could you please send a clearer photo of the SAT question?"
-            reply_text = clean_math_text(raw_reply)
-        except Exception as e:
-            log.exception("Gemini student error")
-            reply_text = f"⚠️ Temporary high demand on the AI service. Please try again in a moment. ({type(e).__name__})"
-
-        conn.execute("INSERT INTO chat_history(user_id, role, content, ts) VALUES(?, 'user', ?, ?)", (uid, user_log_text, now_ts))
-        conn.execute("INSERT INTO chat_history(user_id, role, content, ts) VALUES(?, 'model', ?, ?)", (uid, reply_text, time.time()))
-
-        solution_img = build_solution_image(reply_text, prompt_text)
-        if solution_img:
-            await tg_client.send_file(
-                event.chat_id,
-                solution_img,
-                caption="📐 Step-by-Step Visual Solution",
-            )
-
-        for chunk in [reply_text[i:i + 4000] for i in range(0, len(reply_text), 4000)]:
-            await event.reply(chunk)
 
 
 # ================= ADMIN AI DEVELOPER & CONTROLLER =================
@@ -663,9 +589,11 @@ async def handle_admin_message(event):
                 ),
             )
             sol_text = clean_math_text(s_resp.text or "")
-            sol_img = build_solution_image(sol_text, text)
-            if sol_img:
-                await tg_client.send_file(event.chat_id, sol_img, caption="📐 Step-by-Step Visual Solution")
+            sol_pdf = build_solution_pdf(sol_text, text)
+            if sol_pdf:
+                pdf_file = io.BytesIO(sol_pdf)
+                pdf_file.name = "SAT_Solution.pdf"
+                await tg_client.send_file(event.chat_id, pdf_file, caption="📄 Step-by-Step SAT Solution (PDF)")
             await event.reply(sol_text or "Could not generate solution.")
             return
 
@@ -779,7 +707,80 @@ async def handle_admin_message(event):
         await event.reply(clean_math_text(route.get("reply", "Ready! Send me an SAT question, a PDF guide, or ask for statistics.")))
 
 
-# ================= TELEGRAM EVENT ROUTER =================
+async def handle_student_message(event, sender):
+    uid = sender.id
+    full_name = f"{sender.first_name or ''} {sender.last_name or ''}".strip() or "Unknown"
+    username = sender.username or ""
+    now_ts = time.time()
+    has_photo = bool(event.photo)
+
+    conn.execute("""
+        INSERT INTO students(user_id, full_name, username, msg_count, photo_count, first_seen, last_seen)
+        VALUES(?, ?, ?, 1, ?, ?, ?)
+        ON CONFLICT(user_id) DO UPDATE SET
+            full_name=excluded.full_name,
+            username=excluded.username,
+            msg_count=students.msg_count + 1,
+            photo_count=students.photo_count + excluded.photo_count,
+            last_seen=excluded.last_seen
+    """, (uid, full_name, username, 1 if has_photo else 0, now_ts, now_ts))
+
+    if not ai_client:
+        await event.reply("⚠️ AI Support is temporarily offline (GEMINI_API_KEY missing).")
+        return
+
+    async with tg_client.action(event.chat_id, "typing"):
+        contents = []
+        past = conn.execute(
+            "SELECT role, content FROM chat_history WHERE user_id=? ORDER BY id DESC LIMIT 4", (uid,)
+        ).fetchall()
+        for row in reversed(past):
+            contents.append(types.Content(role=row["role"], parts=[types.Part.from_text(text=row["content"])]))
+
+        user_parts = []
+        user_log_text = event.raw_text or ""
+        if has_photo:
+            img_bytes = await event.download_media(bytes)
+            user_parts.append(types.Part.from_bytes(data=img_bytes, mime_type="image/jpeg"))
+            if not user_log_text:
+                user_log_text = "[Sent an SAT question image]"
+
+        prompt_text = event.raw_text.strip() if event.raw_text else "Solve this SAT question step-by-step and state the exact final answer clearly."
+        user_parts.append(types.Part.from_text(text=prompt_text))
+        contents.append(types.Content(role="user", parts=user_parts))
+
+        try:
+            response = await generate_with_retry(
+                contents=contents,
+                config=types.GenerateContentConfig(
+                    system_instruction=STUDENT_SYSTEM_PROMPT,
+                    temperature=0.1,
+                ),
+            )
+            raw_reply = response.text or "Could you please send a clearer photo of the SAT question?"
+            reply_text = clean_math_text(raw_reply)
+        except Exception as e:
+            log.exception("Gemini student error")
+            reply_text = f"⚠️ Temporary high demand on the AI service. Please try again in a moment. ({type(e).__name__})"
+
+        conn.execute("INSERT INTO chat_history(user_id, role, content, ts) VALUES(?, 'user', ?, ?)", (uid, user_log_text, now_ts))
+        conn.execute("INSERT INTO chat_history(user_id, role, content, ts) VALUES(?, 'model', ?, ?)", (uid, reply_text, time.time()))
+
+        sol_pdf = build_solution_pdf(reply_text, prompt_text)
+        if sol_pdf:
+            pdf_file = io.BytesIO(sol_pdf)
+            pdf_file.name = "SAT_Solution.pdf"
+            await tg_client.send_file(
+                event.chat_id,
+                pdf_file,
+                caption="📄 Step-by-Step SAT Solution (PDF)",
+            )
+
+        for chunk in [reply_text[i:i + 4000] for i in range(0, len(reply_text), 4000)]:
+            await event.reply(chunk)
+
+
+# ================= TELEGRAM EVENT ROUTER (MARKS AS READ -> 2 TICKS) =================
 @tg_client.on(events.NewMessage(incoming=True, func=lambda e: e.is_private))
 async def on_private_message(event):
     sender = await event.get_sender()
@@ -787,6 +788,14 @@ async def on_private_message(event):
         return
 
     try:
+        try:
+            await tg_client.send_read_acknowledge(event.chat_id, max_id=event.id)
+        except Exception:
+            try:
+                await event.mark_read()
+            except Exception:
+                pass
+
         if sender.id in ADMIN_IDS:
             await handle_admin_message(event)
         else:
