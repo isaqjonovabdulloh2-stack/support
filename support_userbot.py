@@ -213,7 +213,6 @@ def build_solution_image(solution_text: str, problem_context: str) -> bytes | No
                 continue
             cleaned_lines.extend(textwrap.wrap(line, width=80))
 
-        # Keep concise key lines so image renders fast and looks crisp
         display_lines = cleaned_lines[:18] if cleaned_lines else ["Step-by-step SAT solution ready."]
 
         combined_ctx = f"{problem_context}\n{solution_text}".lower()
@@ -440,6 +439,17 @@ def generate_stats_report() -> str:
     return "\n".join(lines)
 
 
+async def fetch_main_bot_queue_status() -> str:
+    if not MAIN_BOT_USERNAME:
+        return "⚠️ `MAIN_BOT_USERNAME` is not set in Render environment variables."
+    await tg_client.send_message(MAIN_BOT_USERNAME, "/queue")
+    await asyncio.sleep(1.5)
+    async for msg in tg_client.iter_messages(MAIN_BOT_USERNAME, limit=5):
+        if msg.out is False and msg.raw_text:
+            return f"📋 **Main Bot ({MAIN_BOT_USERNAME}) Queue & Questions:**\n\n{msg.raw_text}"
+    return f"ℹ️ Sent `/queue` to `{MAIN_BOT_USERNAME}`, but no reply was received yet."
+
+
 def _build_router_prompt() -> str:
     today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     tomorrow_str = (datetime.now(timezone.utc) + timedelta(days=1)).strftime("%Y-%m-%d")
@@ -450,7 +460,7 @@ Current UTC date: {today_str} (Tomorrow UTC: {tomorrow_str}).
 
 Determine what the Admin wants to do and output ONLY valid JSON:
 {{
-  "intent": "edit_github_code" | "add_sat_question" | "publish_question" | "show_stats" | "chat",
+  "intent": "edit_github_code" | "add_sat_question" | "publish_question" | "check_posted_questions" | "show_stats" | "chat",
   "target_file": "bot.py",
   "reply": "Clear English message to the admin",
   "question_data": {{
@@ -462,10 +472,11 @@ Determine what the Admin wants to do and output ONLY valid JSON:
 }}
 
 Guidelines:
-- Choose "add_sat_question" when the Admin sends an SAT math problem (image or text) and asks to add it (for today -> {today_str}, for tomorrow -> {tomorrow_str}, or if time limit is given like "60 sec is given" -> 60). Always compute the exact correct SAT answer if not explicitly written!
+- Choose "add_sat_question" when the Admin sends an SAT math problem (image or text) and asks to add it (for today -> {today_str}, for tomorrow -> {tomorrow_str}, or if time limit is given like "60 sec is given" -> 60). Carefully solve the problem and check choices (A, B, C, D) before setting "answer".
 - Choose "publish_question" when the Admin asks to publish / open / post a queued SAT question immediately right now.
+- Choose "check_posted_questions" when the Admin asks which questions are posted/queued/scheduled on the main bot (e.g. "which questions are posted already", "show queue").
+- Choose "show_stats" ONLY when the Admin specifically asks about support users/students/participants/analytics.
 - Choose "edit_github_code" whenever the Admin asks to modify, fix, update, or add features/rules to the bot code or PDF spec.
-- Choose "show_stats" when the Admin asks for user statistics or participants.
 - Choose "chat" for general questions or follow-ups."""
 
 
@@ -489,6 +500,9 @@ async def handle_admin_message(event):
 
     if text.lower() in ("/stats", "stats", "/users"):
         await event.reply(generate_stats_report())
+        return
+    if text.lower() in ("/queue", "queue"):
+        await event.reply(await fetch_main_bot_queue_status())
         return
     if text.lower() == "/backup":
         await send_db_backup(force=True)
@@ -542,7 +556,12 @@ async def handle_admin_message(event):
             await event.reply(generate_stats_report())
             return
 
-        # 2. ADD SAT QUESTION TO MAIN BOT
+        # 2. CHECK POSTED / QUEUED QUESTIONS ON MAIN BOT
+        if intent == "check_posted_questions":
+            await event.reply(await fetch_main_bot_queue_status())
+            return
+
+        # 3. ADD SAT QUESTION TO MAIN BOT
         if intent == "add_sat_question":
             if not MAIN_BOT_USERNAME:
                 await event.reply("⚠️ `MAIN_BOT_USERNAME` is not set in Render environment variables.")
@@ -570,7 +589,7 @@ async def handle_admin_message(event):
             )
             return
 
-        # 3. PUBLISH / OPEN QUEUED QUESTION IMMEDIATELY ON MAIN BOT
+        # 4. PUBLISH / OPEN QUEUED QUESTION IMMEDIATELY ON MAIN BOT
         if intent == "publish_question":
             if not MAIN_BOT_USERNAME:
                 await event.reply("⚠️ `MAIN_BOT_USERNAME` is not set in Render environment variables.")
@@ -590,7 +609,7 @@ async def handle_admin_message(event):
             await event.reply(f"⚠️ Checked {MAIN_BOT_USERNAME} queue, please send `/post_now ID` directly if needed.")
             return
 
-        # 4. EDIT GITHUB CODE DIRECTLY
+        # 5. EDIT GITHUB CODE DIRECTLY
         if intent == "edit_github_code":
             if not GITHUB_TOKEN:
                 await event.reply("⚠️ `GITHUB_TOKEN` is missing in Render environment variables. Cannot push code changes.")
@@ -642,7 +661,7 @@ async def handle_admin_message(event):
                 await status_msg.edit(f"❌ **Failed to update GitHub:**\n`{e}`")
             return
 
-        # 5. GENERAL CHAT
+        # 6. GENERAL CHAT
         await event.reply(clean_math_text(route.get("reply", "Ready! Send me an SAT question, a PDF guide, or ask for statistics.")))
 
 
