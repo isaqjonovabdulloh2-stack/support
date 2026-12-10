@@ -23,13 +23,14 @@ API_ID = int(os.getenv("API_ID", "0"))
 API_HASH = os.getenv("API_HASH", "")
 SESSION_STRING = os.getenv("SESSION_STRING", "")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
+MODEL_NAME = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
 
 # GitHub Integration (for modifying isaqjonovabdulloh2-stack/satlanguage directly)
 GITHUB_TOKEN = os.getenv("GITHUB_TOKEN", "")
 GITHUB_REPO = os.getenv("GITHUB_REPO", "isaqjonovabdulloh2-stack/satlanguage")
 GITHUB_BRANCH = os.getenv("GITHUB_BRANCH", "main")
 
-# Main SAT Bot username (e.g. @sat800league_bot) to forward /add questions
+# Main SAT Bot username (e.g. @sat800league_bot) to forward /add and /post_now
 MAIN_BOT_USERNAME = os.getenv("MAIN_BOT_USERNAME", "")
 
 # Admin IDs (comma-separated Telegram user IDs)
@@ -37,7 +38,6 @@ ADMIN_IDS = {int(x.strip()) for x in os.getenv("ADMIN_IDS", "").split(",") if x.
 BACKUP_ADMIN_ID = int(os.getenv("BACKUP_ADMIN_ID", str(next(iter(ADMIN_IDS), 0))))
 
 DB_PATH = os.getenv("DB_PATH", "support_data.db")
-MODEL_NAME = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
 
 # ================= DATABASE SETUP =================
 conn = sqlite3.connect(DB_PATH, isolation_level=None)
@@ -65,6 +65,26 @@ CREATE TABLE IF NOT EXISTS chat_history (
 
 ai_client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
 tg_client = TelegramClient(StringSession(SESSION_STRING), API_ID, API_HASH)
+
+
+# ================= GEMINI RETRY HELPER =================
+async def generate_with_retry(contents, config, retries: int = 3):
+    last_err = None
+    for attempt in range(retries):
+        try:
+            return await ai_client.aio.models.generate_content(
+                model=MODEL_NAME,
+                contents=contents,
+                config=config,
+            )
+        except Exception as e:
+            last_err = e
+            err_str = str(e)
+            if ("503" in err_str or "429" in err_str or "UNAVAILABLE" in err_str) and attempt < retries - 1:
+                await asyncio.sleep(1.5 * (attempt + 1))
+                continue
+            raise
+    raise last_err
 
 
 # ================= GITHUB API HELPERS =================
@@ -180,8 +200,7 @@ async def handle_student_message(event, sender):
         contents.append(types.Content(role="user", parts=user_parts))
 
         try:
-            response = await ai_client.aio.models.generate_content(
-                model=MODEL_NAME,
+            response = await generate_with_retry(
                 contents=contents,
                 config=types.GenerateContentConfig(
                     system_instruction=STUDENT_SYSTEM_PROMPT,
@@ -237,12 +256,12 @@ Always respond to the Admin in clear, professional ENGLISH.
 
 Determine what the Admin wants to do and output ONLY valid JSON:
 {
-  "intent": "edit_github_code" | "add_sat_question" | "show_stats" | "chat",
+  "intent": "edit_github_code" | "add_sat_question" | "publish_question" | "show_stats" | "chat",
   "target_file": "bot.py",
   "reply": "Clear English message to the admin",
   "question_data": {
     "qdate": "next or YYYY-MM-DD",
-    "answer": "e.g. B or 3/4; 0.75",
+    "answer": "e.g. A, B, C, D or 3/4; 0.75",
     "time_limit": 180,
     "question_text": "Text of the question if not a photo"
   }
@@ -251,8 +270,9 @@ Determine what the Admin wants to do and output ONLY valid JSON:
 Guidelines:
 - Choose "edit_github_code" whenever the Admin asks to modify, fix, update, or add features/rules to the bot code (including when they upload a PDF guide/specification and say "update/fix the bot according to this PDF"). Set "target_file" to the most relevant file in the repo (usually "bot.py", or "db.py", "scoring.py", "config.py", "card.py").
 - Choose "add_sat_question" when the Admin sends an SAT math problem (image or text) and asks to add it to the bot's daily question queue.
+- Choose "publish_question" when the Admin asks to publish / open / post a queued SAT question immediately right now.
 - Choose "show_stats" when the Admin asks who participated, how many people are using the support/bot, or asks for user analytics.
-- Choose "chat" for general questions."""
+- Choose "chat" for general questions or follow-ups."""
 
 
 CODE_EDITOR_PROMPT = """You are an expert Python & aiogram 3 developer modifying a file in the GitHub repository `isaqjonovabdulloh2-stack/satlanguage`.
@@ -307,8 +327,7 @@ async def handle_admin_message(event):
         )
 
         try:
-            r_resp = await ai_client.aio.models.generate_content(
-                model=MODEL_NAME,
+            r_resp = await generate_with_retry(
                 contents=router_contents,
                 config=types.GenerateContentConfig(
                     system_instruction=ROUTER_PROMPT,
@@ -336,9 +355,9 @@ async def handle_admin_message(event):
                 return
             qd = route.get("question_data") or {}
             qdate = qd.get("qdate", "next")
-            ans = qd.get("answer", "").strip()
-            tlim = qd.get("time_limit", 180)
-            qbody = qd.get("question_text", "").strip()
+            ans = str(qd.get("answer", "")).strip()
+            tlim = int(qd.get("time_limit") or 180)
+            qbody = str(qd.get("question_text", "")).strip()
 
             if not ans:
                 await event.reply("⚠️ Could not determine the correct answer for this question. Please specify the answer (e.g., `Answer: B`).")
@@ -348,16 +367,36 @@ async def handle_admin_message(event):
             if event.photo:
                 await tg_client.send_file(MAIN_BOT_USERNAME, event.photo, caption=cmd)
             else:
-                await tg_client.send_message(MAIN_BOT_USERNAME, f"{cmd}\n{qbody}")
+                await tg_client.send_message(MAIN_BOT_USERNAME, f"{cmd}\n{qbody}".strip())
 
             await event.reply(
                 f"✅ **Question Forwarded to Main Bot ({MAIN_BOT_USERNAME})!**\n\n"
                 f"• **Command:** `{cmd}`\n"
-                f"• **Note:** Make sure this Support Account's Telegram ID is listed in the main bot's `ADMIN_IDS`."
+                f"• **Tip:** Say *\"publish this question now\"* if you want to open it immediately."
             )
             return
 
-        # 3. EDIT GITHUB CODE DIRECTLY
+        # 3. PUBLISH / OPEN QUEUED QUESTION IMMEDIATELY ON MAIN BOT
+        if intent == "publish_question":
+            if not MAIN_BOT_USERNAME:
+                await event.reply("⚠️ `MAIN_BOT_USERNAME` is not set in Render environment variables.")
+                return
+            await tg_client.send_message(MAIN_BOT_USERNAME, "/queue")
+            await asyncio.sleep(1.5)
+            async for msg in tg_client.iter_messages(MAIN_BOT_USERNAME, limit=5):
+                if msg.out is False and msg.raw_text:
+                    for line in msg.raw_text.splitlines():
+                        line = line.strip()
+                        if line.startswith("#") and "·" in line:
+                            qid = line[1:].split("·", 1)[0].strip()
+                            if qid.isdigit():
+                                await tg_client.send_message(MAIN_BOT_USERNAME, f"/post_now {qid}")
+                                await event.reply(f"🚀 Sent `/post_now {qid}` to {MAIN_BOT_USERNAME}!")
+                                return
+            await event.reply(f"⚠️ Checked {MAIN_BOT_USERNAME} queue, please send `/post_now ID` directly if needed.")
+            return
+
+        # 4. EDIT GITHUB CODE DIRECTLY
         if intent == "edit_github_code":
             if not GITHUB_TOKEN:
                 await event.reply("⚠️ `GITHUB_TOKEN` is missing in Render environment variables. Cannot push code changes.")
@@ -378,8 +417,7 @@ async def handle_admin_message(event):
                     f"--- CURRENT CODE OF {target_file} ---\n{current_code}"
                 )
 
-                e_resp = await ai_client.aio.models.generate_content(
-                    model=MODEL_NAME,
+                e_resp = await generate_with_retry(
                     contents=editor_contents,
                     config=types.GenerateContentConfig(
                         system_instruction=CODE_EDITOR_PROMPT,
@@ -410,7 +448,7 @@ async def handle_admin_message(event):
                 await status_msg.edit(f"❌ **Failed to update GitHub:**\n`{e}`")
             return
 
-        # 4. GENERAL CHAT
+        # 5. GENERAL CHAT
         await event.reply(route.get("reply", "Ready! Send me an SAT question, a PDF guide, or ask for statistics."))
 
 
