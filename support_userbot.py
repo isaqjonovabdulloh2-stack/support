@@ -1,7 +1,9 @@
 import asyncio
 import base64
+import io
 import json
 import logging
+import math
 import os
 import sqlite3
 import tempfile
@@ -12,6 +14,9 @@ import aiohttp
 from aiohttp import web
 from google import genai
 from google.genai import types
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
 from telethon import TelegramClient, events
 from telethon.sessions import StringSession
 
@@ -87,6 +92,49 @@ async def generate_with_retry(contents, config, retries: int = 3):
     raise last_err
 
 
+# ================= DIAGRAM GENERATOR FOR STUDENTS =================
+def build_math_diagram(problem_context: str) -> tuple[bytes | None, str]:
+    """Generates a visual diagram image when the problem involves a unit circle or coordinate/angle setup."""
+    text_low = (problem_context or "").lower()
+    if "unit circle" in text_low or ("radians" in text_low and ("pqr" in text_low or "1/2" in text_low)):
+        try:
+            fig, ax = plt.subplots(figsize=(5.5, 5.5), dpi=160)
+            ax.set_aspect("equal")
+
+            angles = [i * 2 * math.pi / 360 for i in range(361)]
+            ax.plot([math.cos(a) for a in angles], [math.sin(a) for a in angles], linewidth=2.2)
+
+            ax.axhline(0, linewidth=1)
+            ax.axvline(0, linewidth=1)
+
+            y_val = math.sqrt(3) / 2
+            ax.scatter([0, 1, 0.5, 0.5], [0, 0, y_val, -y_val], zorder=5)
+            ax.plot([0, 1], [0, 0], linestyle="--", linewidth=1.3)
+            ax.plot([0, 0.5], [0, y_val], linewidth=1.6)
+            ax.plot([0, 0.5], [0, -y_val], linewidth=1.6)
+            ax.plot([0.5, 0.5], [-y_val, y_val], linestyle=":", linewidth=1.3)
+
+            ax.text(0.04, -0.14, "Q(0, 0)", fontsize=10, fontweight="bold")
+            ax.text(1.05, 0.04, "P(1, 0)", fontsize=10, fontweight="bold")
+            ax.text(0.55, y_val + 0.05, "R₁(1/2, √3/2)\nθ = +π/3", fontsize=9)
+            ax.text(0.55, -y_val - 0.18, "R₂(1/2, -√3/2)\nθ = -π/3", fontsize=9)
+
+            ax.set_xlim(-1.35, 1.48)
+            ax.set_ylim(-1.35, 1.35)
+            ax.set_title("Unit Circle: x = 1/2  ⇒  θ = ±π/3 + 2πk", fontsize=11, pad=10)
+            ax.grid(True, linestyle="--", alpha=0.35)
+
+            buf = io.BytesIO()
+            plt.tight_layout()
+            plt.savefig(buf, format="png")
+            plt.close(fig)
+            buf.seek(0)
+            return buf.read(), "📐 Unit Circle Diagram (P, Q, and possible positions of R)"
+        except Exception:
+            log.exception("Diagram generation failed")
+    return None, ""
+
+
 # ================= GITHUB API HELPERS =================
 async def github_get_file(file_path: str) -> tuple[str, str]:
     """Fetch file content and SHA from GitHub repository."""
@@ -147,13 +195,14 @@ Your job is to help students understand SAT problems they send as images or text
 
 STRICT RULES:
 1. ALWAYS respond 100% in clear, encouraging, academic ENGLISH — even if the student writes in Uzbek, Russian, or any other language.
-2. When a student sends an image of an SAT question (Math, Reading, or Writing):
-   - Briefly state what the problem is testing.
-   - Provide a complete, clear **Step-by-Step Solution** showing all formulas, algebra, or grammar rules used.
-   - Clearly highlight the **Final Answer** at the end.
-   - Include a short **SAT Pro Tip / Shortcut** (such as a Desmos trick or elimination strategy).
-3. Keep formatting clean for Telegram (use **bold** for headers and final answers, clean line breaks, and Unicode math symbols like ², √, π, ≠, ≤, ≥, ÷, ×, ½, ¾). Do NOT use raw LaTeX dollar signs ($...$).
-4. If the student asks follow-up questions, patiently explain the exact step they are confused about.
+2. NEVER output raw LaTeX like $...$, $$...$$, \\frac{...}{...}, \\text{...}, or \\div. Write clean, readable plain math using Unicode symbols (², ³, √, π, ±, ≠, ≤, ≥, ×, /) so Telegram renders every character cleanly.
+3. Verify every calculation carefully and explicitly check each answer choice (A, B, C, D) before stating the final answer so there are zero arithmetic or choice mistakes.
+4. Structure every solution cleanly:
+   - **Concept & Setup**
+   - **Step-by-Step Solution**
+   - **Choice Verification**
+   - **Final Answer**
+   - **SAT Tip**
 5. If a message is unrelated to SAT or studying, politely decline in English and offer help with SAT prep."""
 
 
@@ -189,6 +238,7 @@ async def handle_student_message(event, sender):
 
         user_parts = []
         user_log_text = event.raw_text or ""
+        img_bytes = None
         if has_photo:
             img_bytes = await event.download_media(bytes)
             user_parts.append(types.Part.from_bytes(data=img_bytes, mime_type="image/jpeg"))
@@ -204,7 +254,7 @@ async def handle_student_message(event, sender):
                 contents=contents,
                 config=types.GenerateContentConfig(
                     system_instruction=STUDENT_SYSTEM_PROMPT,
-                    temperature=0.3,
+                    temperature=0.2,
                 ),
             )
             reply_text = response.text or "Could you please send a clearer photo of the SAT question?"
@@ -214,6 +264,10 @@ async def handle_student_message(event, sender):
 
         conn.execute("INSERT INTO chat_history(user_id, role, content, ts) VALUES(?, 'user', ?, ?)", (uid, user_log_text, now_ts))
         conn.execute("INSERT INTO chat_history(user_id, role, content, ts) VALUES(?, 'model', ?, ?)", (uid, reply_text, time.time()))
+
+        diagram_bytes, diagram_caption = build_math_diagram(f"{prompt_text}\n{reply_text}")
+        if diagram_bytes:
+            await tg_client.send_file(event.chat_id, diagram_bytes, caption=diagram_caption)
 
         for chunk in [reply_text[i:i + 4000] for i in range(0, len(reply_text), 4000)]:
             await event.reply(chunk)
