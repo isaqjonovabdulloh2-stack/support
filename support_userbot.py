@@ -7,8 +7,9 @@ import math
 import os
 import sqlite3
 import tempfile
+import textwrap
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import aiohttp
 from aiohttp import web
@@ -17,6 +18,7 @@ from google.genai import types
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
+from PIL import Image, ImageDraw, ImageFont
 from telethon import TelegramClient, events
 from telethon.sessions import StringSession
 
@@ -29,6 +31,7 @@ API_HASH = os.getenv("API_HASH", "")
 SESSION_STRING = os.getenv("SESSION_STRING", "")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
 MODEL_NAME = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
+FALLBACK_MODEL = os.getenv("GEMINI_FALLBACK_MODEL", "gemini-2.5-flash")
 
 # GitHub Integration (for modifying isaqjonovabdulloh2-stack/satlanguage directly)
 GITHUB_TOKEN = os.getenv("GITHUB_TOKEN", "")
@@ -40,7 +43,6 @@ MAIN_BOT_USERNAME = os.getenv("MAIN_BOT_USERNAME", "")
 
 # Admin IDs (comma-separated Telegram user IDs)
 ADMIN_IDS = {int(x.strip()) for x in os.getenv("ADMIN_IDS", "").split(",") if x.strip().isdigit()}
-BACKUP_ADMIN_ID = int(os.getenv("BACKUP_ADMIN_ID", str(next(iter(ADMIN_IDS), 0))))
 
 DB_PATH = os.getenv("DB_PATH", "support_data.db")
 
@@ -72,72 +74,171 @@ ai_client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
 tg_client = TelegramClient(StringSession(SESSION_STRING), API_ID, API_HASH)
 
 
-# ================= GEMINI RETRY HELPER =================
-async def generate_with_retry(contents, config, retries: int = 3):
+# ================= GEMINI RETRY + FALLBACK HELPER =================
+def _is_transient_overload(err: Exception) -> bool:
+    s = str(err).upper()
+    return any(k in s for k in ("503", "429", "500", "502", "504", "UNAVAILABLE", "OVERLOADED", "RESOURCE_EXHAUSTED"))
+
+
+async def generate_with_retry(contents, config, retries: int = 6):
+    if not ai_client:
+        raise RuntimeError("GEMINI_API_KEY is not configured.")
+
+    models_to_try = [MODEL_NAME]
+    if FALLBACK_MODEL and FALLBACK_MODEL != MODEL_NAME:
+        models_to_try.append(FALLBACK_MODEL)
+
+    delays = [1.5, 3.0, 5.0, 8.0, 12.0, 15.0]
     last_err = None
-    for attempt in range(retries):
-        try:
-            return await ai_client.aio.models.generate_content(
-                model=MODEL_NAME,
-                contents=contents,
-                config=config,
-            )
-        except Exception as e:
-            last_err = e
-            err_str = str(e)
-            if ("503" in err_str or "429" in err_str or "UNAVAILABLE" in err_str) and attempt < retries - 1:
-                await asyncio.sleep(1.5 * (attempt + 1))
-                continue
-            raise
+
+    for model_idx, mdl in enumerate(models_to_try):
+        max_attempts = retries if model_idx == 0 else 3
+        for attempt in range(max_attempts):
+            try:
+                return await ai_client.aio.models.generate_content(
+                    model=mdl,
+                    contents=contents,
+                    config=config,
+                )
+            except Exception as e:
+                last_err = e
+                if _is_transient_overload(e) and attempt < max_attempts - 1:
+                    wait_s = delays[min(attempt, len(delays) - 1)]
+                    log.warning("Transient Gemini error on %s (attempt %d/%d): %s. Retrying in %.1fs...",
+                                mdl, attempt + 1, max_attempts, e, wait_s)
+                    await asyncio.sleep(wait_s)
+                    continue
+                if _is_transient_overload(e) and model_idx < len(models_to_try) - 1:
+                    log.warning("Switching from %s to fallback model %s due to overload.", mdl, models_to_try[model_idx + 1])
+                    break
+                raise
+
     raise last_err
 
 
-# ================= DIAGRAM GENERATOR FOR STUDENTS =================
-def build_math_diagram(problem_context: str) -> tuple[bytes | None, str]:
-    """Generates a visual diagram image when the problem involves a unit circle or coordinate/angle setup."""
-    text_low = (problem_context or "").lower()
-    if "unit circle" in text_low or ("radians" in text_low and ("pqr" in text_low or "1/2" in text_low)):
-        try:
-            fig, ax = plt.subplots(figsize=(5.5, 5.5), dpi=160)
-            ax.set_aspect("equal")
+# ================= VISUAL SOLUTION IMAGE GENERATOR =================
+def _load_font(size: int, bold: bool = False):
+    candidates = [
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf" if bold else "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "C:/Windows/Fonts/arialbd.ttf" if bold else "C:/Windows/Fonts/arial.ttf",
+    ]
+    for path in candidates:
+        if os.path.exists(path):
+            try:
+                return ImageFont.truetype(path, size=size)
+            except Exception:
+                pass
+    return ImageFont.load_default()
 
-            angles = [i * 2 * math.pi / 360 for i in range(361)]
-            ax.plot([math.cos(a) for a in angles], [math.sin(a) for a in angles], linewidth=2.2)
 
-            ax.axhline(0, linewidth=1)
-            ax.axvline(0, linewidth=1)
+def _render_unit_circle_plot_bytes() -> bytes:
+    fig, ax = plt.subplots(figsize=(5.4, 5.4), dpi=160)
+    ax.set_aspect("equal")
 
-            y_val = math.sqrt(3) / 2
-            ax.scatter([0, 1, 0.5, 0.5], [0, 0, y_val, -y_val], zorder=5)
-            ax.plot([0, 1], [0, 0], linestyle="--", linewidth=1.3)
-            ax.plot([0, 0.5], [0, y_val], linewidth=1.6)
-            ax.plot([0, 0.5], [0, -y_val], linewidth=1.6)
-            ax.plot([0.5, 0.5], [-y_val, y_val], linestyle=":", linewidth=1.3)
+    angles = [i * 2 * math.pi / 360 for i in range(361)]
+    ax.plot([math.cos(a) for a in angles], [math.sin(a) for a in angles], color="#2563EB", linewidth=2.2)
 
-            ax.text(0.04, -0.14, "Q(0, 0)", fontsize=10, fontweight="bold")
-            ax.text(1.05, 0.04, "P(1, 0)", fontsize=10, fontweight="bold")
-            ax.text(0.55, y_val + 0.05, "R₁(1/2, √3/2)\nθ = +π/3", fontsize=9)
-            ax.text(0.55, -y_val - 0.18, "R₂(1/2, -√3/2)\nθ = -π/3", fontsize=9)
+    ax.axhline(0, color="#64748B", linewidth=1)
+    ax.axvline(0, color="#64748B", linewidth=1)
 
-            ax.set_xlim(-1.35, 1.48)
-            ax.set_ylim(-1.35, 1.35)
-            ax.set_title("Unit Circle: x = 1/2  ⇒  θ = ±π/3 + 2πk", fontsize=11, pad=10)
-            ax.grid(True, linestyle="--", alpha=0.35)
+    y_val = math.sqrt(3) / 2
+    ax.scatter([0, 1, 0.5, 0.5], [0, 0, y_val, -y_val], color="#DC2626", zorder=5)
+    ax.plot([0, 1], [0, 0], linestyle="--", color="#0F172A", linewidth=1.3)
+    ax.plot([0, 0.5], [0, y_val], color="#059669", linewidth=1.6)
+    ax.plot([0, 0.5], [0, -y_val], color="#D97706", linewidth=1.6)
+    ax.plot([0.5, 0.5], [-y_val, y_val], linestyle=":", color="#475569", linewidth=1.3)
 
-            buf = io.BytesIO()
-            plt.tight_layout()
-            plt.savefig(buf, format="png")
-            plt.close(fig)
-            buf.seek(0)
-            return buf.read(), "📐 Unit Circle Diagram (P, Q, and possible positions of R)"
-        except Exception:
-            log.exception("Diagram generation failed")
-    return None, ""
+    ax.text(0.04, -0.14, "Q(0, 0)", fontsize=10, fontweight="bold", color="#0F172A")
+    ax.text(1.04, 0.04, "P(1, 0)", fontsize=10, fontweight="bold", color="#0F172A")
+    ax.text(0.55, y_val + 0.05, "R₁(1/2, +√3/2)\nθ = +π/3", fontsize=9, color="#059669")
+    ax.text(0.55, -y_val - 0.20, "R₂(1/2, -√3/2)\nθ = -π/3", fontsize=9, color="#D97706")
+
+    ax.set_xlim(-1.35, 1.52)
+    ax.set_ylim(-1.35, 1.35)
+    ax.set_title("Unit Circle: x = cos(θ) = 1/2  ⇒  θ = ±π/3 + 2πk", fontsize=10.5, pad=10)
+    ax.grid(True, linestyle="--", alpha=0.35)
+
+    buf = io.BytesIO()
+    plt.tight_layout()
+    plt.savefig(buf, format="png")
+    plt.close(fig)
+    buf.seek(0)
+    return buf.read()
+
+
+def build_solution_image(solution_text: str, problem_context: str) -> bytes | None:
+    """Creates a clean visual solution sheet image (with diagram if applicable + step-by-step summary)."""
+    try:
+        width = 1000
+        bg_color = (15, 23, 42)
+        card_color = (30, 41, 59)
+        accent_color = (56, 189, 248)
+        text_color = (241, 245, 249)
+        muted_color = (148, 163, 184)
+
+        font_title = _load_font(28, bold=True)
+        font_sub = _load_font(18, bold=True)
+        font_body = _load_font(18, bold=False)
+
+        cleaned_lines = []
+        for raw_line in (solution_text or "").splitlines():
+            line = raw_line.replace("**", "").replace("*", "").replace("`", "").strip()
+            if not line:
+                continue
+            wrapped = textwrap.wrap(line, width=82)
+            cleaned_lines.extend(wrapped)
+
+        display_lines = cleaned_lines[:24]
+
+        combined_ctx = f"{problem_context}\n{solution_text}".lower()
+        has_diagram = any(k in combined_ctx for k in ("unit circle", "radians", "pqr", "cos", "sin", "angle", "circle"))
+
+        diagram_img = None
+        if has_diagram:
+            diag_bytes = _render_unit_circle_plot_bytes()
+            diagram_img = Image.open(io.BytesIO(diag_bytes)).convert("RGBA")
+            diagram_img = diagram_img.resize((440, 440), Image.Resampling.LANCZOS)
+
+        text_block_h = len(display_lines) * 26 + 40
+        diag_block_h = (diagram_img.height + 36) if diagram_img else 0
+        total_h = 115 + diag_block_h + text_block_h + 40
+
+        img = Image.new("RGBA", (width, total_h), bg_color)
+        draw = ImageDraw.Draw(img)
+
+        draw.rounded_rectangle([24, 20, width - 24, 86], radius=14, fill=card_color, outline=accent_color, width=2)
+        draw.text((44, 36), "SAT 800 LEAGUE — VISUAL SOLUTION & STEPS", font=font_title, fill=accent_color)
+
+        y_cursor = 104
+
+        if diagram_img:
+            draw.rounded_rectangle([24, y_cursor, width - 24, y_cursor + diag_block_h], radius=14, fill=card_color)
+            x_center = (width - diagram_img.width) // 2
+            img.paste(diagram_img, (x_center, y_cursor + 18), diagram_img)
+            y_cursor += diag_block_h + 18
+
+        draw.rounded_rectangle([24, y_cursor, width - 24, y_cursor + text_block_h], radius=14, fill=card_color)
+        draw.text((44, y_cursor + 14), "Step-by-Step Breakdown:", font=font_sub, fill=accent_color)
+
+        ty = y_cursor + 44
+        for line in display_lines:
+            color = accent_color if ("final answer" in line.lower() or "choice" in line.lower() or line.startswith(("1.", "2.", "3.", "4."))) else text_color
+            draw.text((44, ty), line, font=font_body, fill=color)
+            ty += 26
+
+        draw.text((44, total_h - 30), "SAT 800 AI Support • Step-by-Step Visual Guide", font=_load_font(15), fill=muted_color)
+
+        out_buf = io.BytesIO()
+        img.convert("RGB").save(out_buf, format="PNG", optimize=True)
+        out_buf.seek(0)
+        return out_buf.read()
+    except Exception:
+        log.exception("Failed to build visual solution image")
+        return None
 
 
 # ================= GITHUB API HELPERS =================
 async def github_get_file(file_path: str) -> tuple[str, str]:
-    """Fetch file content and SHA from GitHub repository."""
     url = f"https://api.github.com/repos/{GITHUB_REPO}/contents/{file_path}?ref={GITHUB_BRANCH}"
     headers = {
         "Authorization": f"Bearer {GITHUB_TOKEN}",
@@ -154,7 +255,6 @@ async def github_get_file(file_path: str) -> tuple[str, str]:
 
 
 async def github_update_file(file_path: str, new_content: str, sha: str, commit_msg: str) -> str:
-    """Commit and push updated file content to GitHub repository."""
     url = f"https://api.github.com/repos/{GITHUB_REPO}/contents/{file_path}"
     headers = {
         "Authorization": f"Bearer {GITHUB_TOKEN}",
@@ -196,11 +296,11 @@ Your job is to help students understand SAT problems they send as images or text
 STRICT RULES:
 1. ALWAYS respond 100% in clear, encouraging, academic ENGLISH — even if the student writes in Uzbek, Russian, or any other language.
 2. NEVER output raw LaTeX like $...$, $$...$$, \\frac{...}{...}, \\text{...}, or \\div. Write clean, readable plain math using Unicode symbols (², ³, √, π, ±, ≠, ≤, ≥, ×, /) so Telegram renders every character cleanly.
-3. Verify every calculation carefully and explicitly check each answer choice (A, B, C, D) before stating the final answer so there are zero arithmetic or choice mistakes.
+3. Carefully check every arithmetic step and every answer choice (A, B, C, D) before choosing the final answer. Never guess or contradict your own algebra.
 4. Structure every solution cleanly:
-   - **Concept & Setup**
+   - **Problem Overview**
    - **Step-by-Step Solution**
-   - **Choice Verification**
+   - **Choice Check (A, B, C, D)**
    - **Final Answer**
    - **SAT Tip**
 5. If a message is unrelated to SAT or studying, politely decline in English and offer help with SAT prep."""
@@ -238,7 +338,6 @@ async def handle_student_message(event, sender):
 
         user_parts = []
         user_log_text = event.raw_text or ""
-        img_bytes = None
         if has_photo:
             img_bytes = await event.download_media(bytes)
             user_parts.append(types.Part.from_bytes(data=img_bytes, mime_type="image/jpeg"))
@@ -260,14 +359,18 @@ async def handle_student_message(event, sender):
             reply_text = response.text or "Could you please send a clearer photo of the SAT question?"
         except Exception as e:
             log.exception("Gemini student error")
-            reply_text = f"⚠️ Temporary error analyzing your question. Please try again. ({type(e).__name__})"
+            reply_text = f"⚠️ Temporary high demand on the AI service. Please try again in a moment. ({type(e).__name__})"
 
         conn.execute("INSERT INTO chat_history(user_id, role, content, ts) VALUES(?, 'user', ?, ?)", (uid, user_log_text, now_ts))
         conn.execute("INSERT INTO chat_history(user_id, role, content, ts) VALUES(?, 'model', ?, ?)", (uid, reply_text, time.time()))
 
-        diagram_bytes, diagram_caption = build_math_diagram(f"{prompt_text}\n{reply_text}")
-        if diagram_bytes:
-            await tg_client.send_file(event.chat_id, diagram_bytes, caption=diagram_caption)
+        solution_img = build_solution_image(reply_text, prompt_text)
+        if solution_img:
+            await tg_client.send_file(
+                event.chat_id,
+                solution_img,
+                caption="📐 Step-by-Step Visual Solution",
+            )
 
         for chunk in [reply_text[i:i + 4000] for i in range(0, len(reply_text), 4000)]:
             await event.reply(chunk)
@@ -304,28 +407,32 @@ def generate_stats_report() -> str:
     return "\n".join(lines)
 
 
-ROUTER_PROMPT = """You are the AI Lead Developer & Manager for the 'SAT 800 League' Telegram bot (GitHub repo: isaqjonovabdulloh2-stack/satlanguage).
+def _build_router_prompt() -> str:
+    today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    tomorrow_str = (datetime.now(timezone.utc) + timedelta(days=1)).strftime("%Y-%m-%d")
+    return f"""You are the AI Lead Developer & Manager for the 'SAT 800 League' Telegram bot (GitHub repo: isaqjonovabdulloh2-stack/satlanguage).
 You receive commands, images, or PDF documents from the Admin (in Uzbek, Russian, or English).
 Always respond to the Admin in clear, professional ENGLISH.
+Current UTC date: {today_str} (Tomorrow UTC: {tomorrow_str}).
 
 Determine what the Admin wants to do and output ONLY valid JSON:
-{
+{{
   "intent": "edit_github_code" | "add_sat_question" | "publish_question" | "show_stats" | "chat",
   "target_file": "bot.py",
   "reply": "Clear English message to the admin",
-  "question_data": {
-    "qdate": "next or YYYY-MM-DD",
+  "question_data": {{
+    "qdate": "{today_str}, {tomorrow_str}, or next",
     "answer": "e.g. A, B, C, D or 3/4; 0.75",
     "time_limit": 180,
     "question_text": "Text of the question if not a photo"
-  }
-}
+  }}
+}}
 
 Guidelines:
-- Choose "edit_github_code" whenever the Admin asks to modify, fix, update, or add features/rules to the bot code (including when they upload a PDF guide/specification and say "update/fix the bot according to this PDF"). Set "target_file" to the most relevant file in the repo (usually "bot.py", or "db.py", "scoring.py", "config.py", "card.py").
-- Choose "add_sat_question" when the Admin sends an SAT math problem (image or text) and asks to add it to the bot's daily question queue.
+- Choose "add_sat_question" when the Admin sends an SAT math problem (image or text) and asks to add it (for today -> {today_str}, for tomorrow -> {tomorrow_str}, or if time limit is given like "60 sec is given" -> 60). Always compute the exact correct SAT answer if not explicitly written!
 - Choose "publish_question" when the Admin asks to publish / open / post a queued SAT question immediately right now.
-- Choose "show_stats" when the Admin asks who participated, how many people are using the support/bot, or asks for user analytics.
+- Choose "edit_github_code" whenever the Admin asks to modify, fix, update, or add features/rules to the bot code or PDF spec.
+- Choose "show_stats" when the Admin asks for user statistics or participants.
 - Choose "chat" for general questions or follow-ups."""
 
 
@@ -335,7 +442,7 @@ You will be given:
 2. The Admin's instruction (and optionally an attached PDF or image specification).
 
 Your task:
-- Apply the requested changes cleanly, safely, and completely without breaking existing functionality, database schemas, or Render backup logic.
+- Apply the requested changes cleanly, safely, and completely without breaking existing functionality, database schemas, or Saved Messages backup logic.
 - Output ONLY a valid JSON object:
 {
   "commit_message": "Short clear git commit message in English",
@@ -352,7 +459,7 @@ async def handle_admin_message(event):
         return
     if text.lower() == "/backup":
         await send_db_backup(force=True)
-        await event.reply("✅ Support database backup sent.")
+        await event.reply("✅ Support database backup sent to Saved Messages.")
         return
 
     if not ai_client:
@@ -384,7 +491,7 @@ async def handle_admin_message(event):
             r_resp = await generate_with_retry(
                 contents=router_contents,
                 config=types.GenerateContentConfig(
-                    system_instruction=ROUTER_PROMPT,
+                    system_instruction=_build_router_prompt(),
                     response_mime_type="application/json",
                     temperature=0.1,
                 ),
@@ -392,7 +499,7 @@ async def handle_admin_message(event):
             route = json.loads(r_resp.text)
         except Exception as e:
             log.exception("Admin router error")
-            await event.reply(f"❌ Failed to understand request: {e}")
+            await event.reply(f"❌ Temporary high demand on Gemini API. Please retry in a few seconds. ({type(e).__name__})")
             return
 
         intent = route.get("intent", "chat")
@@ -519,14 +626,12 @@ async def on_private_message(event):
         await handle_student_message(event, sender)
 
 
-# ================= RENDER KEEP-ALIVE & AUTO BACKUP =================
+# ================= RENDER KEEP-ALIVE & AUTO BACKUP (SAVED MESSAGES ONLY) =================
 _last_backup_ts = 0.0
 
 
 async def send_db_backup(force: bool = False):
     global _last_backup_ts
-    if not BACKUP_ADMIN_ID:
-        return
     if not force and (time.time() - _last_backup_ts < 3600):
         return
     _last_backup_ts = time.time()
@@ -539,13 +644,13 @@ async def send_db_backup(force: bool = False):
 
     try:
         await tg_client.send_file(
-            BACKUP_ADMIN_ID,
+            "me",
             tmp_path,
             caption=f"💾 SAT Support DB Backup ({datetime.now(timezone.utc):%Y-%m-%d %H:%M UTC})",
             silent=True,
         )
     except Exception:
-        log.exception("Backup send failed")
+        log.exception("Backup send to Saved Messages failed")
     finally:
         if os.path.exists(tmp_path):
             os.remove(tmp_path)
