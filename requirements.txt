@@ -2,3 +2,4 @@ telethon
 google-genai
 aiohttp
 matplotlib
+pillow
