@@ -90,6 +90,7 @@ def clean_math_text(text: str) -> str:
     if not text:
         return ""
     s = text
+    s = s.replace("\\r\\n", "\n").replace("\\n", "\n").replace("\\t", " ")
     s = s.replace("$$", "").replace("$", "")
     s = s.replace("\\pm", "±").replace("\\mp", "∓")
     s = s.replace("\\pi", "π")
@@ -98,10 +99,22 @@ def clean_math_text(text: str) -> str:
     s = s.replace("\\times", "×").replace("\\cdot", "·").replace("\\div", "/")
     s = s.replace("\\le", "≤").replace("\\ge", "≥").replace("\\neq", "≠").replace("\\ne", "≠")
     s = s.replace("\\approx", "≈").replace("\\rightarrow", "→").replace("\\Rightarrow", "⇒")
+    s = re.sub(r"\\(cos|sin|tan|cot|sec|csc|log|ln)\b", r"\1", s)
+    s = re.sub(r"\^\s*\\circ", "°", s)
+    s = s.replace("\\circ", "°")
     s = re.sub(r"\\frac\s*\{([^{}]+)\}\s*\{([^{}]+)\}", r"(\1)/(\2)", s)
     s = re.sub(r"\\text\s*\{([^{}]+)\}", r"\1", s)
     s = s.replace("{", "").replace("}", "")
+    s = re.sub(r"\n{3,}", "\n\n", s)
     return s.strip()
+
+
+def _extract_reply_if_raw_json(text: str) -> str:
+    """If a model returned raw JSON text accidentally, unwrap its 'reply' field cleanly."""
+    parsed = parse_json_safely(text)
+    if isinstance(parsed, dict) and isinstance(parsed.get("reply"), str) and parsed["reply"].strip():
+        return clean_math_text(parsed["reply"])
+    return clean_math_text(text)
 
 
 def _pdf_ascii_safe(text: str) -> str:
@@ -121,6 +134,7 @@ def _pdf_ascii_safe(text: str) -> str:
         "≈": "~=",
         "→": "->",
         "⇒": "=>",
+        "°": " deg",
         "²": "^2",
         "³": "^3",
         "₁": "_1",
@@ -145,12 +159,14 @@ def parse_json_safely(raw_text: str) -> dict | None:
         cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)
         cleaned = re.sub(r"\s*```$", "", cleaned)
     try:
-        return json.loads(cleaned)
+        obj = json.loads(cleaned)
+        return obj if isinstance(obj, dict) else None
     except Exception:
         match = re.search(r"\{.*\}", cleaned, flags=re.DOTALL)
         if match:
             try:
-                return json.loads(match.group(0))
+                obj = json.loads(match.group(0))
+                return obj if isinstance(obj, dict) else None
             except Exception:
                 return None
         return None
@@ -293,7 +309,7 @@ def build_solution_pdf(solution_text: str, problem_context: str) -> bytes | None
                 pdf.ln(4)
 
         pdf.set_text_color(15, 23, 42)
-        for raw_line in clean_math_text(solution_text).splitlines():
+        for raw_line in _extract_reply_if_raw_json(solution_text).splitlines():
             line = raw_line.replace("**", "").replace("*", "").replace("`", "").strip()
             if not line:
                 pdf.ln(2)
@@ -395,14 +411,14 @@ Your job is to solve EVERY SAT question (Math, Reading, Writing, geometry, trigo
 
 STRICT RULES:
 1. ALWAYS respond 100% in clear, concise, encouraging academic ENGLISH — even if the user writes in Uzbek, Russian, or any other language.
-2. NEVER write LaTeX commands like $, $$, \\frac, \\pm, \\pi, \\text, \\div, or \\circ. Always write plain readable math using ±, π, √, ², ×, /.
-3. Before stating the final answer, check EVERY option (A, B, C, D) carefully with exact arithmetic so your final letter/value is 100% consistent with your steps.
-4. Keep the structure clear and easy to scan:
-   - **Solution Steps**
-   - **Checking Choices**
-   - **Final Answer**
-   - **SAT Tip**
-5. Always answer any SAT/study question or follow-up helpfully."""
+2. NEVER write LaTeX commands like $, $$, \\frac, \\pm, \\pi, \\text, \\div, \\cos, \\sin, or \\circ. Always write plain readable math using ±, π, √, ², °, cos, sin, ×, /.
+3. NEVER output JSON, code blocks, or escaped \\n strings. Always write clean readable plain text with real line breaks.
+4. Before stating the final answer, check EVERY option (A, B, C, D) carefully with exact arithmetic so your final letter/value is 100% consistent with your steps.
+5. Keep the structure clear and easy to scan:
+   Solution Steps:
+   Checking Choices:
+   Final Answer:
+   SAT Tip:"""
 
 
 # ================= ADMIN AI DEVELOPER & CONTROLLER =================
@@ -470,8 +486,8 @@ Determine what the Admin wants to do and output ONLY valid JSON:
 }}
 
 Guidelines:
+- Choose "solve_for_admin" when the Admin asks for the answer/solution/explanation of a question (e.g. "give me answer", "solve this", "javobini top").
 - Choose "add_sat_question" when the Admin sends an SAT problem (image or text, including a previously sent image) and asks to add/put/schedule it (today -> {today_str}, tomorrow -> {tomorrow_str}, time like "60 sec" -> 60, clock like "20:41" -> "20:41"). Carefully solve the problem and verify choices A, B, C, D before setting "answer".
-- Choose "solve_for_admin" when the Admin sends a problem and asks for its solution/explanation/answer without adding to queue.
 - Choose "publish_question" when the Admin asks to publish / open / post a queued SAT question immediately right now.
 - Choose "check_posted_questions" when the Admin asks which questions are posted/queued/scheduled on the main bot.
 - Choose "show_stats" ONLY when the Admin specifically asks about support users/students/participants/analytics.
@@ -492,6 +508,20 @@ Your task:
   "summary_of_changes": "Detailed English explanation of what was modified in the code",
   "updated_code": "THE ENTIRE, COMPLETE, RUNNABLE PYTHON FILE CONTENT (do not truncate or use placeholders like '# ... rest of code')"
 }"""
+
+
+async def _send_solution_with_pdf(chat_id: int, reply_to_id: int | None, sol_text: str, problem_context: str):
+    clean_sol = _extract_reply_if_raw_json(sol_text) or "Could not generate solution."
+    sol_pdf = build_solution_pdf(clean_sol, problem_context)
+    if sol_pdf:
+        pdf_file = io.BytesIO(sol_pdf)
+        pdf_file.name = "SAT_Solution.pdf"
+        await tg_client.send_file(chat_id, pdf_file, caption="📄 Step-by-Step SAT Solution (PDF)")
+    for chunk in [clean_sol[i:i + 4000] for i in range(0, len(clean_sol), 4000)]:
+        if reply_to_id:
+            await tg_client.send_message(chat_id, chunk, reply_to=reply_to_id)
+        else:
+            await tg_client.send_message(chat_id, chunk)
 
 
 async def handle_admin_message(event):
@@ -537,6 +567,23 @@ async def handle_admin_message(event):
                 active_photo_bytes = cached[0]
                 media_part = types.Part.from_bytes(data=active_photo_bytes, mime_type="image/jpeg")
 
+        # Fast-path if admin explicitly asks for answer/solution on an image/problem
+        low_text = text.lower()
+        if any(k in low_text for k in ("give me answer", "give answer", "solve this", "yechimini", "javobini")):
+            solve_contents = []
+            if media_part:
+                solve_contents.append(media_part)
+            solve_contents.append(text or "Solve this SAT question step-by-step and give the exact final answer.")
+            s_resp = await generate_with_retry(
+                contents=solve_contents,
+                config=types.GenerateContentConfig(
+                    system_instruction=STUDENT_SYSTEM_PROMPT,
+                    temperature=0.1,
+                ),
+            )
+            await _send_solution_with_pdf(event.chat_id, event.id, s_resp.text or "", text)
+            return
+
         repo_files = await github_list_files()
 
         router_contents = []
@@ -558,7 +605,7 @@ async def handle_admin_message(event):
             )
             route = parse_json_safely(r_resp.text)
             if not route:
-                fallback_msg = clean_math_text(r_resp.text or "") or "Ready! Please clarify your command."
+                fallback_msg = _extract_reply_if_raw_json(r_resp.text or "") or "Ready! Please clarify your command."
                 await event.reply(fallback_msg)
                 return
         except Exception as e:
@@ -588,13 +635,7 @@ async def handle_admin_message(event):
                     temperature=0.1,
                 ),
             )
-            sol_text = clean_math_text(s_resp.text or "")
-            sol_pdf = build_solution_pdf(sol_text, text)
-            if sol_pdf:
-                pdf_file = io.BytesIO(sol_pdf)
-                pdf_file.name = "SAT_Solution.pdf"
-                await tg_client.send_file(event.chat_id, pdf_file, caption="📄 Step-by-Step SAT Solution (PDF)")
-            await event.reply(sol_text or "Could not generate solution.")
+            await _send_solution_with_pdf(event.chat_id, event.id, s_resp.text or "", text)
             return
 
         if intent == "add_sat_question":
@@ -704,7 +745,8 @@ async def handle_admin_message(event):
                 await status_msg.edit(f"❌ **Failed to update GitHub:**\n`{e}`")
             return
 
-        await event.reply(clean_math_text(route.get("reply", "Ready! Send me an SAT question, a PDF guide, or ask for statistics.")))
+        clean_reply = _extract_reply_if_raw_json(route.get("reply", "")) or "Ready! Send me an SAT question, a PDF guide, or ask for statistics."
+        await event.reply(clean_reply)
 
 
 async def handle_student_message(event, sender):
@@ -758,7 +800,7 @@ async def handle_student_message(event, sender):
                 ),
             )
             raw_reply = response.text or "Could you please send a clearer photo of the SAT question?"
-            reply_text = clean_math_text(raw_reply)
+            reply_text = _extract_reply_if_raw_json(raw_reply)
         except Exception as e:
             log.exception("Gemini student error")
             reply_text = f"⚠️ Temporary high demand on the AI service. Please try again in a moment. ({type(e).__name__})"
@@ -766,18 +808,7 @@ async def handle_student_message(event, sender):
         conn.execute("INSERT INTO chat_history(user_id, role, content, ts) VALUES(?, 'user', ?, ?)", (uid, user_log_text, now_ts))
         conn.execute("INSERT INTO chat_history(user_id, role, content, ts) VALUES(?, 'model', ?, ?)", (uid, reply_text, time.time()))
 
-        sol_pdf = build_solution_pdf(reply_text, prompt_text)
-        if sol_pdf:
-            pdf_file = io.BytesIO(sol_pdf)
-            pdf_file.name = "SAT_Solution.pdf"
-            await tg_client.send_file(
-                event.chat_id,
-                pdf_file,
-                caption="📄 Step-by-Step SAT Solution (PDF)",
-            )
-
-        for chunk in [reply_text[i:i + 4000] for i in range(0, len(reply_text), 4000)]:
-            await event.reply(chunk)
+        await _send_solution_with_pdf(event.chat_id, event.id, reply_text, prompt_text)
 
 
 # ================= TELEGRAM EVENT ROUTER (MARKS AS READ -> 2 TICKS) =================
