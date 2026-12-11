@@ -1747,7 +1747,7 @@ Current UTC date: {today_str} (Tomorrow UTC: {tomorrow_str}).
 
 Determine what the Admin wants to do and output ONLY valid JSON:
 {{
-  "intent": "edit_github_code" | "add_sat_question" | "publish_question" | "check_posted_questions" | "solve_for_admin" | "analyze_document" | "show_stats" | "chat",
+  "intent": "generate_sat_question" | "edit_github_code" | "add_sat_question" | "publish_question" | "check_posted_questions" | "solve_for_admin" | "analyze_document" | "show_stats" | "chat",
   "target_file": "bot.py",
   "reply": "Clear English message to the admin",
   "question_data": {{
@@ -1766,6 +1766,8 @@ Guidelines:
 - Choose "publish_question" when the Admin asks to publish / open / post a queued SAT question immediately right now.
 - Choose "check_posted_questions" when the Admin asks which questions are posted/queued/scheduled on the main bot.
 - Choose "show_stats" ONLY when the Admin specifically asks about support users/students/participants/analytics.
+- Choose "generate_sat_question" when the Admin asks you to CREATE / write / come up with a NEW SAT question (e.g. "misol tuzib ber", "menga sat uchun misol ber", "make me a hard geometry question") and attached no problem.
+- If the Admin refers to the question you just generated ("shu misolni", "this one", "bu yoqdi") and wants it added/scheduled, choose "add_sat_question" (the generated question is stored; its answer is given in the message).
 - Choose "edit_github_code" whenever the Admin asks to modify, fix, update, or add features/rules to the bot code or PDF spec.
 - Choose "chat" for general questions or follow-ups."""
 
@@ -1944,6 +1946,205 @@ def _looks_like_solve_request(text: str, has_media: bool) -> bool:
     return bool(_SOLVE_RE.search(text))
 
 
+
+# ================= SAT QUESTION GENERATOR (admin: "misol tuzib ber") =================
+_last_generated: dict[int, dict] = {}   # admin_id -> {image, answer, time_limit, text, ts}
+
+GEN_QUESTION_PROMPT = """You are an expert SAT question writer for 'SAT 800 League'. Write ONE brand-new, original, exam-quality SAT question in ENGLISH, following the digital SAT style.
+The admin's request (may be Uzbek/Russian/English, may name a topic, section or difficulty) is given below. If nothing is specified, pick a Math question of medium-hard difficulty.
+RULES:
+- Plain readable math only: no LaTeX, no $ signs, no markdown. Use ±, π, √, ², ³, °, ≤, ≥, ×, /.
+- Multiple choice with exactly 4 choices A-D (one correct, plausible distractors from typical mistakes), OR a student-produced response (choices = null) when that fits the topic.
+- The question must have exactly ONE correct answer. Compute it with exact arithmetic and verify it (and every choice) before you answer.
+- If the question needs a figure (geometry, graph, table), describe it fully in the text so a diagram can be drawn from it; never leave out data needed to solve it.
+- Reading & Writing questions need a short original passage (25-70 words) in "passage".
+Output ONLY valid JSON:
+{"section": "Math" | "Reading and Writing", "topic": "short topic name", "difficulty": "easy|medium|hard",
+ "passage": "" , "question": "question text", "choices": {"A": "...", "B": "...", "C": "...", "D": "..."} | null,
+ "answer": "B or 3/4 or 12", "solution": "brief correct solution, 2-5 lines"}"""
+
+
+def _wrap_px(draw, text: str, font, max_w: int) -> list[str]:
+    lines: list[str] = []
+    for para in (text or "").split("\n"):
+        words, cur = para.split(), ""
+        if not words:
+            lines.append("")
+            continue
+        for w in words:
+            trial = (cur + " " + w).strip()
+            if draw.textlength(trial, font=font) <= max_w or not cur:
+                cur = trial
+            else:
+                lines.append(cur)
+                cur = w
+        lines.append(cur)
+    return lines
+
+
+def render_question_jpeg(q: dict, diagram: bytes | None) -> bytes:
+    """Draw the question (passage, text, optional figure, choices) as a clean exam-style picture."""
+    from PIL import ImageDraw, ImageFont
+    fonts = _find_unicode_fonts()
+    if fonts:
+        f_reg = ImageFont.truetype(fonts[0], 34)
+        f_bold = ImageFont.truetype(fonts[1], 34)
+        f_small = ImageFont.truetype(fonts[0], 30)
+    else:
+        f_reg = f_bold = f_small = ImageFont.load_default()
+    W, pad = 1100, 60
+    inner = W - 2 * pad
+    tmp = ImageDraw.Draw(Image.new("RGB", (W, 10)))
+    lh = 48
+
+    blocks: list[tuple] = []
+    passage = clean_math_text(str(q.get("passage") or "")).strip()
+    if passage:
+        blocks.append(("box", _wrap_px(tmp, passage, f_small, inner - 40)))
+    blocks.append(("text", _wrap_px(tmp, clean_math_text(str(q.get("question") or "")), f_reg, inner)))
+    dimg = None
+    if diagram:
+        try:
+            dimg = Image.open(io.BytesIO(diagram)).convert("RGB")
+            ratio = min(inner / dimg.width, 650 / dimg.height, 1.0)
+            dimg = dimg.resize((max(1, int(dimg.width * ratio)), max(1, int(dimg.height * ratio))))
+            blocks.append(("img", dimg))
+        except Exception:
+            dimg = None
+    choices = q.get("choices")
+    if isinstance(choices, dict):
+        for k in "ABCD":
+            if k in choices:
+                blocks.append(("choice", k, _wrap_px(tmp, clean_math_text(str(choices[k])), f_reg, inner - 90)))
+
+    h = pad
+    for b in blocks:
+        if b[0] == "box":
+            h += len(b[1]) * 42 + 50
+        elif b[0] == "text":
+            h += len(b[1]) * lh + 25
+        elif b[0] == "img":
+            h += b[1].height + 30
+        else:
+            h += max(1, len(b[2])) * lh + 12
+    h += pad
+    img = Image.new("RGB", (W, h), "white")
+    d = ImageDraw.Draw(img)
+    y = pad
+    for b in blocks:
+        if b[0] == "box":
+            bh = len(b[1]) * 42 + 30
+            d.rounded_rectangle([pad, y, W - pad, y + bh], radius=14, fill=(241, 245, 249), outline=(203, 213, 225))
+            ty = y + 15
+            for ln in b[1]:
+                d.text((pad + 20, ty), ln, font=f_small, fill=(30, 41, 59))
+                ty += 42
+            y += bh + 20
+        elif b[0] == "text":
+            for ln in b[1]:
+                d.text((pad, y), ln, font=f_reg, fill=(15, 23, 42))
+                y += lh
+            y += 25
+        elif b[0] == "img":
+            img.paste(b[1], ((W - b[1].width) // 2, y))
+            y += b[1].height + 30
+        else:
+            d.text((pad, y), f"{b[1]})", font=f_bold, fill=(3, 105, 161))
+            for ln in (b[2] or [""]):
+                d.text((pad + 90, y), ln, font=f_reg, fill=(15, 23, 42))
+                y += lh
+            y += 12
+    out = io.BytesIO()
+    img.save(out, format="JPEG", quality=92)
+    return out.getvalue()
+
+
+def _norm_answer(a: str) -> str:
+    a = (a or "").strip().lower()
+    m = re.match(r"^\(?([a-d])\)?(?:[\s.):]|$)", a)
+    if m:
+        return m.group(1)
+    a = a.replace(" ", "").rstrip(".")
+    try:
+        if "/" in a:
+            n, dnm = a.split("/", 1)
+            return f"{float(n) / float(dnm):.4f}"
+        return f"{float(a):.4f}"
+    except Exception:
+        return a
+
+
+async def generate_sat_question_flow(event, text: str, admin_id: int) -> None:
+    status = await event.reply("🧠 Creating a new SAT question...", parse_mode=None)
+    try:
+        async with tg_client.action(event.chat_id, "typing"):
+            resp = await generate_with_retry(
+                contents=[f"Admin request: {text or 'a medium-hard SAT Math question'}"],
+                config=types.GenerateContentConfig(system_instruction=GEN_QUESTION_PROMPT,
+                                                   response_mime_type="application/json", temperature=0.8),
+                timeout=120,
+            )
+        q = parse_json_safely(resp.text or "")
+        if not q or not q.get("question") or not str(q.get("answer", "")).strip():
+            await status.edit("❌ The question came out malformed. Please try again.")
+            return
+        ans = str(q["answer"]).strip()
+        qtext = clean_math_text(str(q.get("passage") or "") + "\n" + str(q["question"]))
+        if isinstance(q.get("choices"), dict):
+            qtext += "\n" + "\n".join(f"{k}) {clean_math_text(str(v))}" for k, v in q["choices"].items())
+
+        diagram = await make_diagram_png([], qtext, str(q.get("solution") or ""))
+        jpeg = await asyncio.to_thread(render_question_jpeg, q, diagram)
+
+        # independent check: solve the finished picture from scratch and compare with the answer key
+        warn = ""
+        try:
+            chk = await generate_with_retry(
+                contents=[types.Content(role="user", parts=[
+                    types.Part.from_bytes(data=jpeg, mime_type="image/jpeg"),
+                    types.Part.from_text(text="Solve this SAT question and give the exact final answer.")])],
+                config=types.GenerateContentConfig(system_instruction=get_student_prompt(), temperature=0.1),
+                retries=2, timeout=90,
+            )
+            got = _final_answer_line(chk.text or "")
+            if got and _norm_answer(got) != _norm_answer(ans):
+                warn = f"\n\n⚠️ Independent check gave: {got}. Answer key says: {ans}. Please verify before posting."
+        except Exception:
+            log.exception("question self-check skipped")
+
+        _last_generated[admin_id] = {"image": jpeg, "answer": ans, "time_limit": 180,
+                                     "text": qtext, "ts": time.time()}
+        _last_admin_photo[admin_id] = (jpeg, time.time())   # so "give me answer" works on it too
+
+        f = io.BytesIO(jpeg)
+        f.name = "sat_question.jpg"
+        cap = (f"📝 {q.get('section', 'SAT')} · {q.get('topic', '')} · {q.get('difficulty', '')}\n"
+               f"✅ Answer: {ans}{warn}\n\n"
+               "Like it? Say: \"add this to tomorrow 20:00, 90 sec\". Want another? Say: \"another question\".")
+        await status.delete()
+        await tg_client.send_file(event.chat_id, f, caption=cap[:1000], reply_to=event.id, parse_mode=None)
+    except Exception as e:
+        log.exception("generate_sat_question failed")
+        try:
+            await status.edit(f"❌ Could not create the question ({type(e).__name__}). Please try again.")
+        except Exception:
+            pass
+
+
+_GEN_NOUN_RE = re.compile(r"(misol|masala|savol|question|problem|example|пример|задач|вопрос)", re.IGNORECASE)
+_GEN_VERB_RE = re.compile(
+    r"(\btuz(?:ib|ing)?\b|yarat|o['‘’`ʼ]?ylab\s*top|generate|create|\bmake\b|\bwrite\b|come up|give me (?:a|an|another|new)"
+    r"|\byangi\b|\bboshqa\b|\banother\b|\bnew\b|придума|составь|создай)", re.IGNORECASE)
+
+
+def _looks_like_generate_request(text: str, has_media: bool) -> bool:
+    if not text or has_media:
+        return False
+    if _ADD_RE.search(text) or _CODE_RE.search(text):
+        return False
+    return bool(_GEN_NOUN_RE.search(text) and _GEN_VERB_RE.search(text))
+
+
 # ================= ADMIN HANDLER =================
 async def handle_admin_message(event):
     admin_id = event.sender_id or 0
@@ -2040,16 +2241,24 @@ async def handle_admin_message(event):
         prompt = text or "Solve this SAT question step-by-step and give the exact final answer."
         await solve_and_deliver(event.chat_id, event.id, parts, prompt, active_photo_bytes)
 
+    # Fast path: "misol tuzib ber" -> generate a brand-new SAT question with picture
+    if _looks_like_generate_request(text, media.present):
+        await generate_sat_question_flow(event, text, admin_id)
+        return
+
     # Fast path: explicit "answer / solve / javob / yechim" request (no AI routing needed -> instant & reliable)
     if _looks_like_solve_request(text, bool(parts)):
         await do_solve()
         return
 
     repo_files = await github_list_files()
+    _g = _last_generated.get(admin_id)
+    _gen_note = (f"\nA question generated by you {int((now_ts - _g['ts']) / 60)} min ago is stored (answer key: {_g['answer']}); "
+                 f"if the Admin says 'this/shu misol', use add_sat_question." if _g and now_ts - _g["ts"] <= 43200 else "")
     router_contents = list(parts)
     router_contents.append(
         f"Available files in GitHub repo: {', '.join(repo_files)}\n"
-        f"Admin message: {text or ('Process this PDF instruction.' if media.is_pdf else 'Hello')}"
+        f"Admin message: {text or ('Process this PDF instruction.' if media.is_pdf else 'Hello')}" + _gen_note
     )
 
     try:
@@ -2073,6 +2282,10 @@ async def handle_admin_message(event):
         return
 
     intent = route.get("intent", "chat")
+
+    if intent == "generate_sat_question":
+        await generate_sat_question_flow(event, text, admin_id)
+        return
 
     if intent == "show_stats":
         await event.reply(generate_stats_report())
@@ -2108,6 +2321,16 @@ async def handle_admin_message(event):
         except (TypeError, ValueError):
             tlim = _parse_time_limit_seconds(text, 180)
         qbody = str(qd.get("question_text", "")).strip()
+
+        gen = _last_generated.get(admin_id)
+        if (gen and now_ts - gen["ts"] <= 43200 and not media.image_bytes and not media.is_pdf
+                and (active_photo_bytes is None or active_photo_bytes == gen["image"])):
+            active_photo_bytes = gen["image"]
+            parts = [types.Part.from_bytes(data=gen["image"], mime_type="image/jpeg")]
+            ans = gen["answer"]            # verified key beats the router's guess
+            qbody = ""
+            if not re.search(r"\d\s*(?:minutes?|mins?|m|seconds?|secs?|s)\b", low):
+                tlim = gen["time_limit"]
 
         if not ans:
             await event.reply("⚠️ Could not determine the correct answer for this question. Please specify the answer (e.g., `Answer: B`).")
