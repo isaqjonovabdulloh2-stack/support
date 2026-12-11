@@ -70,6 +70,10 @@ ADMIN_IDS = {int(x.strip()) for x in os.getenv("ADMIN_IDS", "").split(",") if x.
 # When the admin adds a question, also send a verification PDF with the full solution (1/0)
 SEND_PDF_ON_ADD = os.getenv("SEND_PDF_ON_ADD", "1").strip() not in ("0", "false", "no")
 
+ADMIN_TZ_HOURS = int(os.getenv("ADMIN_TZ_HOURS", "5") or 5)   # Uzbekistan = UTC+5
+# set to 1 only if the main bot's /add accepts a 4th field "HH:MM"
+ADD_INCLUDE_TIME = os.getenv("ADD_INCLUDE_TIME", "0").strip() in ("1", "true", "yes")
+
 MAX_UPLOAD_MB = 15  # Gemini inline limit is ~20 MB per request
 DB_PATH = os.getenv("DB_PATH", "support_data.db")
 
@@ -287,7 +291,7 @@ def _parse_target_date(text: str) -> str:
     m_iso = re.search(r"\b(20\d{2}-\d{2}-\d{2})\b", low)
     if m_iso:
         return m_iso.group(1)
-    now_utc = datetime.now(timezone.utc)
+    now_utc = datetime.now(timezone.utc) + timedelta(hours=ADMIN_TZ_HOURS)
     if "tomorrow" in low or "ertaga" in low:
         return (now_utc + timedelta(days=1)).strftime("%Y-%m-%d")
     if "today" in low or "bugun" in low:
@@ -1740,8 +1744,8 @@ async def fetch_main_bot_queue_status() -> str:
 
 
 def _build_router_prompt() -> str:
-    today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-    tomorrow_str = (datetime.now(timezone.utc) + timedelta(days=1)).strftime("%Y-%m-%d")
+    today_str = (datetime.now(timezone.utc) + timedelta(hours=ADMIN_TZ_HOURS)).strftime("%Y-%m-%d")
+    tomorrow_str = (datetime.now(timezone.utc) + timedelta(hours=ADMIN_TZ_HOURS, days=1)).strftime("%Y-%m-%d")
     return f"""You are the AI Lead Developer & Manager for the 'SAT 800 League' Telegram bot (GitHub repo: {GITHUB_REPO}).
 You receive commands, images, or PDF documents from the Admin (in Uzbek, Russian, or English).
 Always respond to the Admin in clear, professional ENGLISH.
@@ -2331,6 +2335,102 @@ def _looks_like_generate_request(text: str, has_media: bool) -> bool:
     return bool(_GEN_NOUN_RE.search(text) and _GEN_VERB_RE.search(text))
 
 
+
+# ================= DETERMINISTIC "ADD TO MAIN BOT" (no AI router, so it never misfires) =================
+_SCHEDULE_RE = re.compile(
+    r"(^\s*/add\b|\badd\b|\bqo['‘’`ʼ]?sh\w*|\bqo['‘’`ʼ]?y\w*|\bqoy\w*|\btashla\w*|\bjoyla\w*|\bschedule\w*)", re.IGNORECASE)
+_NOW_RE = re.compile(r"(publish|post[_ ]?now|\bhozir\b|right now|darhol|\bnow\b)", re.IGNORECASE)
+_CAPTION_ANSWER_RE = re.compile(r"Answer:\s*([A-Da-d]\b|-?\d[\d./]*)")
+
+
+def _looks_like_schedule_request(text: str, has_media: bool) -> bool:
+    if not text or has_media:
+        return False
+    if _CODE_RE.search(text) and not re.match(r"^\s*/add\b", text, re.IGNORECASE):
+        return False
+    if _NOW_RE.search(text) and not re.match(r"^\s*/add\b", text, re.IGNORECASE):
+        return False
+    return bool(_SCHEDULE_RE.search(text))
+
+
+async def schedule_question_flow(event, text: str, admin_id: int) -> bool:
+    """Forward the generated / replied-to question to the main bot as '/add date | answer | seconds'.
+    Returns False when it cannot know the answer (then the normal AI path handles the message)."""
+    now_ts = time.time()
+    explicit = None
+    m = re.match(r"^\s*/add\s+([^|]+?)\s*\|\s*([^|]+?)\s*\|\s*(\d+)\s*(?:\|.*)?$", text.strip(), re.IGNORECASE)
+    if m:
+        explicit = (m.group(1).strip(), m.group(2).strip(), int(m.group(3)))
+
+    img: bytes | None = None
+    ans = ""
+    reply_msg = None
+    try:
+        if event.is_reply:
+            reply_msg = await event.get_reply_message()
+    except Exception:
+        reply_msg = None
+    if reply_msg is not None and getattr(reply_msg, "photo", None):
+        try:
+            img = await reply_msg.download_media(file=bytes)
+            cm = _CAPTION_ANSWER_RE.search(reply_msg.raw_text or "")
+            if cm:
+                ans = cm.group(1).strip()
+        except Exception:
+            log.exception("could not download replied photo")
+            img = None
+
+    gen = _last_generated.get(admin_id)
+    gen_fresh = bool(gen and now_ts - gen["ts"] <= 43200)
+    if img is None and gen_fresh:
+        img, ans = gen["image"], gen["answer"]
+    elif img is not None and gen_fresh and img == gen["image"]:
+        ans = gen["answer"]
+    if img is None:
+        cached = _last_admin_photo.get(admin_id)
+        if cached and now_ts - cached[1] <= 900:
+            img = cached[0]
+
+    if explicit:
+        qdate, ans, tlim = explicit
+    else:
+        gm = _GIVEN_ANSWER_RE.search(text.strip())
+        if gm:
+            ans = gm.group(1).strip()
+        qdate = _parse_target_date(text)
+        tlim = _parse_time_limit_seconds(text, gen["time_limit"] if gen_fresh else 180)
+    if img is None or not ans:
+        return False                                # no picture or no known answer -> let the AI path solve it
+    if not MAIN_BOT_USERNAME:
+        await event.reply("⚠️ `MAIN_BOT_USERNAME` is not set in Render environment variables.")
+        return True
+
+    pub_time = _parse_publish_clock(text)
+    cmd = f"/add {qdate} | {ans} | {tlim}" + (f" | {pub_time}" if (pub_time and ADD_INCLUDE_TIME) else "")
+    f = io.BytesIO(img)
+    f.name = "sat_question.jpg"
+    main_reply = None
+    try:
+        async with tg_client.conversation(MAIN_BOT_USERNAME, timeout=20, total_timeout=20) as conv:
+            await conv.send_file(f, caption=cmd)
+            resp = await conv.get_response()
+            main_reply = (resp.raw_text or "").strip()
+    except asyncio.TimeoutError:
+        main_reply = None
+    except Exception as e:
+        log.exception("forward to main bot failed")
+        await event.reply(f"❌ Could not send to {MAIN_BOT_USERNAME}: {type(e).__name__}: {e}", parse_mode=None)
+        return True
+
+    lines = [f"✅ Sent to {MAIN_BOT_USERNAME}", f"Command: {cmd}"]
+    if pub_time and not ADD_INCLUDE_TIME:
+        lines.append(f"ℹ️ {pub_time} was not sent: I send date | answer | seconds only (the main bot's own schedule decides the time).")
+    lines.append(f"Main bot replied: {main_reply[:700]}" if main_reply else
+                 "Main bot sent no reply within 20 seconds. Check it with /queue.")
+    await event.reply("\n".join(lines), parse_mode=None)
+    return True
+
+
 # ================= ADMIN HANDLER =================
 async def handle_admin_message(event):
     admin_id = event.sender_id or 0
@@ -2426,6 +2526,11 @@ async def handle_admin_message(event):
     async def do_solve():
         prompt = text or "Solve this SAT question step-by-step and give the exact final answer."
         await solve_and_deliver(event.chat_id, event.id, parts, prompt, active_photo_bytes)
+
+    # Fast path: "add this to today 20:00 120sec" or "/add 2026-12-11 | A | 120" (also when replying to the question picture)
+    if _looks_like_schedule_request(text, media.present):
+        if await schedule_question_flow(event, text, admin_id):
+            return
 
     # Fast path: "another" / "yana" right after a generated question -> make a new one with the same request
     if (text and not media.present and _AGAIN_RE.match(text) and not _ADD_RE.search(text) and admin_id in _last_generated):
