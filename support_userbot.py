@@ -1968,13 +1968,14 @@ QUALITY RULES:
 - Use exam-style wording, variable names and phrasing; vary the context (pure algebra, word problem, geometry, data).
 - About 40% of the time use a student-produced response (choices = null) when the topic allows it; for those the answer must be a single number or simple fraction.
 - Plain readable math only: no LaTeX, no $ signs, no markdown. Use ±, π, √, ², ³, °, ≤, ≥, ×, /.
-- If a figure is essential, describe all its data fully in the text (lengths, angles, points).
+- FIGURE RULE: the request says FIGURE REQUIRED yes or no. If YES, build the question around a figure (triangle or right triangle with an altitude, circle with chords/tangents/inscribed angles, parallel lines with a transversal, polygon, coordinate-plane graph of a line/parabola/function, scatterplot with line of best fit, solid) and word it like 'In the figure shown, ...'. A diagram is drawn AUTOMATICALLY from your text, so you must also state EVERY length, angle, point and coordinate needed in words, exactly and consistently. If NO, write a pure text/algebra question.
+- CONSTRUCTION METHOD: decide the final answer FIRST, build the numbers backwards from it so all data is consistent, then check by plugging back in. A question whose data contradict each other is a failure.
 - Reading & Writing questions need a short original passage (30-80 words) in "passage" and must test a subtle point (inference, transitions, evidence, boundaries).
 - Compute the answer with exact arithmetic and verify every choice before answering.
 
 Output ONLY valid JSON:
 {"section": "Math" | "Reading and Writing", "topic": "short topic name", "difficulty": "easy|medium|hard",
- "passage": "", "question": "question text", "choices": {"A": "...", "B": "...", "C": "...", "D": "..."} | null,
+ "figure": true, "passage": "", "question": "question text", "choices": {"A": "...", "B": "...", "C": "...", "D": "..."} | null,
  "answer": "B or 3/4 or 12", "solution": "correct solution, 3-8 short lines"}"""
 
 CRITIC_PROMPT = """You are a strict SAT question reviewer. You get a question WITHOUT its answer key.
@@ -1983,25 +1984,32 @@ CRITIC_PROMPT = """You are a strict SAT question reviewer. You get a question WI
 3. Check validity: exactly one correct answer, enough and consistent data, no ambiguity.
 Output ONLY JSON: {"my_answer": "...", "solution_steps": 0, "difficulty": 0, "unique_answer": true, "problems": "short note of any flaw, or empty"}"""
 
-_HARD_TOPICS = [
+_FIG_TOPICS = [
+    "right triangle with an altitude drawn to the hypotenuse: similar triangles and trig ratios",
+    "two triangles sharing a side: law of sines/cosines style problem with given angles",
+    "circle with a tangent and a chord: angle and length relationships",
+    "inscribed angles and central angles in a circle with arc lengths (radians)",
+    "parallel lines cut by transversals inside a triangle: angle chasing with algebraic angles",
+    "coordinate plane: parabola graph with given vertex/intercepts, find a parameter",
+    "coordinate plane: line and circle (or parabola) intersection read from a graph",
+    "graph of a transformed function f(x): find f of a composite expression",
+    "scatterplot with line of best fit: interpret slope/intercept and predict",
+    "composite solid (cylinder + cone / sphere in a cylinder): volume ratio problem",
+    "isosceles / equilateral triangle inside a square or rectangle: area and length problem",
+    "similar right triangles in a ladder / shadow setup with an unknown ratio",
+    "sector and arc: area of a shaded region in a circle with an inscribed polygon",
+    "system of linear equations shown as two lines on a graph with a parameter condition",
+]
+_TEXT_TOPICS = [
     "systems of equations with no solution / infinitely many solutions (parameter k)",
     "quadratic with a parameter: discriminant, number of real solutions",
-    "factor / remainder theorem with polynomials",
+    "factor / remainder theorem with polynomials (a consistent, solvable setup)",
     "equivalent expressions and rewriting quadratics (completing the square, vertex form)",
     "rational equations with extraneous solutions",
-    "circle equation: completing the square, tangent lines, center and radius from conditions",
-    "right-triangle trigonometry with an altitude / similar triangles (sin, cos, tan)",
-    "radians, arc length, sector area and central angles",
     "exponential growth/decay word problem with changing rates",
-    "function transformations and composite functions f(g(x))",
     "absolute value equations and inequalities with a parameter",
-    "linear inequalities in word problems with constraints (two-variable)",
-    "volume / surface area ratios of solids when dimensions are scaled",
     "conditional probability from a two-way table",
     "standard deviation, mean and median changes when data is altered",
-    "line of best fit, interpreting slope and intercept in context",
-    "nonlinear systems: line intersecting a parabola or circle",
-    "polygon angle chasing with parallel lines and isosceles triangles",
     "percent change chains and reverse percent problems",
     "complex numbers / i powers combined with algebra",
 ]
@@ -2039,27 +2047,29 @@ def _question_as_text(q: dict) -> str:
     return "\n".join(out)
 
 
-async def build_verified_question(text: str, difficulty: str, on_status=None) -> tuple[dict | None, str, str]:
-    """Generate -> independent solve + difficulty rating -> regenerate (max 4 tries) until it is correct AND hard enough.
-    Returns (question, note, rating_text)."""
+async def build_verified_question(text: str, difficulty: str, figure: bool, on_status=None) -> tuple[dict | None, str, str]:
+    """Generate -> independent solve + difficulty rating -> regenerate (max 5 tries) until it is correct AND hard enough.
+    A question whose answer an independent solver disputes is NEVER returned. Returns (question, note, rating_text)."""
     need = {"hard": 8, "medium": 5, "easy": 1}[difficulty]
     recent = _recent_topics()
-    pool = [t for t in _HARD_TOPICS if t not in recent] or _HARD_TOPICS
+    topics = _FIG_TOPICS if figure else _TEXT_TOPICS
+    pool = [t for t in topics if t not in recent] or topics
     suggested = random.choice(pool)
     feedback = ""
     best = None   # (rank, q, note, rating)
-    for attempt in range(1, 5):
+    for attempt in range(1, 6):
         if on_status:
-            await on_status("🧠 Writing a new question..." if attempt == 1 else f"🔁 Making it better (try {attempt}/4)...")
+            await on_status("🧠 Writing a new question..." if attempt == 1 else f"🔁 Making it better (try {attempt}/5)...")
         prompt = (f"Admin request: {text or 'a hard SAT Math question'}\n"
                   f"REQUIRED DIFFICULTY: {difficulty.upper()}\n"
+                  f"FIGURE REQUIRED: {'YES' if figure else 'NO'}\n"
                   f"Suggested topic (use ONLY if the admin named no topic/section): {suggested}\n"
                   f"Recently used topics (do not repeat): {'; '.join(recent) or 'none'}\n{feedback}")
         try:
             resp = await generate_with_retry(
                 contents=[prompt],
                 config=types.GenerateContentConfig(system_instruction=GEN_QUESTION_PROMPT,
-                                                   response_mime_type="application/json", temperature=0.9),
+                                                   response_mime_type="application/json", temperature=0.7),
                 timeout=150)
         except Exception:
             log.exception("question generation attempt failed")
@@ -2094,23 +2104,19 @@ async def build_verified_question(text: str, difficulty: str, on_status=None) ->
 
         if c and match and unique and hard_enough:
             return q, "", rating
-        note = ""
+        reasons, note, rank = [], "", None
         if not c:
-            note = "\n\n⚠️ Not independently verified (checker unavailable). Please check the answer."
+            note = "\n⚠️ Not independently verified (checker unavailable). Please check the answer yourself."
+            rank = (1, 0)
         elif not match:
-            note = f"\n\n⚠️ Independent solver got {c.get('my_answer')}, answer key says {key}. Please verify before posting."
+            reasons.append(f"an independent solver got {c.get('my_answer')} instead of {key}, so the data is inconsistent or the key is wrong")
         elif not unique:
-            note = "\n\n⚠️ The checker thinks the answer may be ambiguous. Please verify."
-        elif not hard_enough:
-            note = f"\n\nℹ️ Difficulty rated {rating}, lower than requested."
-        rank = (1 if match and unique else 0, diff or 0)
-        if best is None or rank > best[0]:
-            best = (rank, q, note, rating)
-        reasons = []
-        if c and not match:
-            reasons.append("an independent solver got a different answer, so the key or the question is wrong/ambiguous")
-        if c and not unique:
             reasons.append(f"it is ambiguous or inconsistent: {c.get('problems', '')}")
+        else:
+            rank = (2, diff or 0)
+            note = f"\nℹ️ Difficulty rated {rating}, lower than requested."
+        if rank and (best is None or rank > best[0]):
+            best = (rank, q, note, rating)
         if not hard_enough:
             reasons.append(f"it was rated only {rating} but must be {difficulty.upper()} (at least {need}/10); it needs more steps or a hidden insight, not a direct formula")
         feedback = ("\nYOUR PREVIOUS QUESTION WAS REJECTED: " + "; ".join(reasons or ["unknown problem"]) +
@@ -2118,6 +2124,25 @@ async def build_verified_question(text: str, difficulty: str, on_status=None) ->
     if best:
         return best[1], best[2], best[3]
     return None, "", ""
+
+
+_AGAIN_RE = re.compile(r"^\s*(another|again|next|one more|yana|boshqa|keyingi)\b.{0,30}$", re.IGNORECASE)
+
+
+def _wants_figure(text: str) -> bool:
+    low = (text or "").lower()
+    if re.search(r"(matnli|text[- ]only|figursiz|chizmasiz|no figure|without (?:a )?figure)", low):
+        return False
+    if re.search(r"(chizma|figure|diagram|rasmli|graph|grafik|uchburchak|triangle|circle|aylana)", low):
+        return True
+    return random.random() < 0.9          # ~90% figure questions, ~10% plain text
+
+
+async def make_question_diagram(qtext: str, solution: str) -> bytes | None:
+    """Figure shown WITH the question: only given data, never the unknown or the answer."""
+    note = ("[FIGURE FOR STUDENTS: draw ONLY the data given in the question. Never label the unknown, the answer or any derived value. "
+            "Use the solution only to place points accurately.]\n")
+    return await make_diagram_png([], note + qtext, solution)
 
 
 def _wrap_px(draw, text: str, font, max_w: int) -> list[str]:
@@ -2244,30 +2269,44 @@ async def generate_sat_question_flow(event, text: str, admin_id: int) -> None:
 
     try:
         difficulty = _requested_difficulty(text)
-        async with tg_client.action(event.chat_id, "typing"):
-            q, note, rating = await build_verified_question(text, difficulty, on_status)
-        if not q:
-            await status.edit("❌ I could not produce a valid question (AI is busy). Please try again.")
-            return
+        figure = _wants_figure(text)
+        q = None
+        note = rating = ""
+        diagram = None
+        for round_no in range(2):                    # 2nd round only if the figure could not be drawn
+            async with tg_client.action(event.chat_id, "typing"):
+                q, note, rating = await build_verified_question(text, difficulty, figure, on_status)
+            if not q:
+                await status.edit("❌ I could not produce a fully verified question this time (the AI kept making inconsistent data). Please send the request again.")
+                return
+            if not figure:
+                break
+            await on_status("🎨 Drawing the figure...")
+            qtext = _question_as_text(q)
+            for _ in range(2):
+                diagram = await make_question_diagram(qtext, str(q.get("solution") or ""))
+                if diagram:
+                    break
+            if diagram:
+                break
+        if figure and not diagram:
+            note += "\n⚠️ The figure could not be drawn automatically."
+
         ans = str(q["answer"]).strip()
         qtext = _question_as_text(q)
-
-        await on_status("🎨 Drawing the question picture...")
-        diagram = await make_diagram_png([], qtext, str(q.get("solution") or ""))
         jpeg = await asyncio.to_thread(render_question_jpeg, q, diagram)
 
         _remember_topic(q.get("topic") or "")
-        _last_generated[admin_id] = {"image": jpeg, "answer": ans, "time_limit": 180,
-                                     "text": qtext, "solution": str(q.get("solution") or ""), "ts": time.time()}
+        _last_generated[admin_id] = {"image": jpeg, "answer": ans, "time_limit": 180, "text": qtext,
+                                     "solution": str(q.get("solution") or ""), "request": text, "ts": time.time()}
         _last_admin_photo[admin_id] = (jpeg, time.time())   # so "give me answer" works on it too
 
-        verified = "✅ Verified by an independent solver" if not note else ""
         f = io.BytesIO(jpeg)
         f.name = "sat_question.jpg"
         cap = (f"📝 {q.get('section', 'SAT')} · {q.get('topic', '')} · {q.get('difficulty', '')}\n"
                f"🔥 Difficulty check: {rating}\n"
-               f"✅ Answer: {ans}\n{verified}{note}\n\n"
-               "Like it? Say: \"add this to tomorrow 20:00, 90 sec\". Want another? Say: \"another question\".")
+               f"✅ Answer: {ans}" + ("\n✔️ Verified by an independent solver" if not note else "") + f"{note}\n\n"
+               "Like it? Say: \"add this to tomorrow 20:00, 90 sec\". Want another? Say: \"another\".")
         await status.delete()
         await tg_client.send_file(event.chat_id, f, caption=cap[:1000], reply_to=event.id, parse_mode=None)
     except Exception as e:
@@ -2387,6 +2426,11 @@ async def handle_admin_message(event):
     async def do_solve():
         prompt = text or "Solve this SAT question step-by-step and give the exact final answer."
         await solve_and_deliver(event.chat_id, event.id, parts, prompt, active_photo_bytes)
+
+    # Fast path: "another" / "yana" right after a generated question -> make a new one with the same request
+    if (text and not media.present and _AGAIN_RE.match(text) and not _ADD_RE.search(text) and admin_id in _last_generated):
+        await generate_sat_question_flow(event, _last_generated[admin_id].get("request", ""), admin_id)
+        return
 
     # Fast path: "misol tuzib ber" -> generate a brand-new SAT question with picture
     if _looks_like_generate_request(text, media.present):
