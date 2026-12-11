@@ -1,3 +1,4 @@
+import ast
 import asyncio
 import base64
 import io
@@ -8,7 +9,9 @@ import os
 import re
 import sqlite3
 import tempfile
+import threading
 import time
+from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 
 import aiohttp
@@ -17,13 +20,18 @@ from fpdf import FPDF
 from google import genai
 from google.genai import types
 import matplotlib
+
 matplotlib.use("Agg")
-import matplotlib.pyplot as plt
-from telethon import TelegramClient, events
-from telethon.sessions import StringSession
+from matplotlib.figure import Figure  # noqa: E402  (OO API = thread-safe, no pyplot global state)
+from matplotlib.patches import Arc, Circle, Polygon  # noqa: E402
+from PIL import Image  # noqa: E402
+from telethon import TelegramClient, events  # noqa: E402
+from telethon.sessions import StringSession  # noqa: E402
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("sat_support")
+for _noisy in ("fontTools", "fontTools.subset", "fontTools.ttLib"):
+    logging.getLogger(_noisy).setLevel(logging.WARNING)
 
 
 def _clean_repo_slug(raw_repo: str) -> str:
@@ -34,14 +42,14 @@ def _clean_repo_slug(raw_repo: str) -> str:
 
 
 # ================= ENVIRONMENT VARIABLES =================
-API_ID = int(os.getenv("API_ID", "0"))
+API_ID = int(os.getenv("API_ID", "0") or 0)
 API_HASH = os.getenv("API_HASH", "")
 SESSION_STRING = os.getenv("SESSION_STRING", "")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
-MODEL_NAME = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
-FALLBACK_MODEL = os.getenv("GEMINI_FALLBACK_MODEL", "gemini-2.5-flash")
+MODEL_NAME = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
+FALLBACK_MODEL = os.getenv("GEMINI_FALLBACK_MODEL", "gemini-2.5-flash-lite")
 
-# GitHub Integration (for modifying isaqjonovabdulloh2-stack/satlanguage directly)
+# GitHub Integration (for modifying the main bot repo directly)
 GITHUB_TOKEN = os.getenv("GITHUB_TOKEN", "").strip()
 GITHUB_REPO = _clean_repo_slug(os.getenv("GITHUB_REPO", "isaqjonovabdulloh2-stack/satlanguage"))
 GITHUB_BRANCH = os.getenv("GITHUB_BRANCH", "main").strip() or "main"
@@ -52,10 +60,14 @@ MAIN_BOT_USERNAME = os.getenv("MAIN_BOT_USERNAME", "").strip()
 # Admin IDs (comma-separated Telegram user IDs)
 ADMIN_IDS = {int(x.strip()) for x in os.getenv("ADMIN_IDS", "").split(",") if x.strip().isdigit()}
 
+# When the admin adds a question, also send a verification PDF with the full solution (1/0)
+SEND_PDF_ON_ADD = os.getenv("SEND_PDF_ON_ADD", "1").strip() not in ("0", "false", "no")
+
+MAX_UPLOAD_MB = 15  # Gemini inline limit is ~20 MB per request
 DB_PATH = os.getenv("DB_PATH", "support_data.db")
 
 # ================= DATABASE SETUP =================
-conn = sqlite3.connect(DB_PATH, isolation_level=None)
+conn = sqlite3.connect(DB_PATH, isolation_level=None, check_same_thread=False)
 conn.row_factory = sqlite3.Row
 conn.execute("""
 CREATE TABLE IF NOT EXISTS students (
@@ -83,72 +95,67 @@ tg_client = TelegramClient(StringSession(SESSION_STRING), API_ID, API_HASH)
 
 # Stores last photo per admin so "send photo first, then command next" works seamlessly
 _last_admin_photo: dict[int, tuple[bytes, float]] = {}
+# One question at a time per user (prevents duplicate answers / quota burn)
+_user_locks: dict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
+_render_lock = threading.Lock()
 
 
 # ================= TEXT SANITIZER & SAFE JSON PARSER =================
+_LATEX_SYMBOLS = {
+    "pm": "±", "mp": "∓", "pi": "π", "theta": "θ", "alpha": "α", "beta": "β", "gamma": "γ",
+    "delta": "δ", "lambda": "λ", "mu": "μ", "sigma": "σ", "phi": "φ", "omega": "ω",
+    "times": "×", "cdot": "·", "div": "÷", "le": "≤", "leq": "≤", "ge": "≥", "geq": "≥",
+    "neq": "≠", "ne": "≠", "approx": "≈", "rightarrow": "→", "to": "→", "Rightarrow": "⇒",
+    "infty": "∞", "circ": "°", "angle": "∠", "triangle": "△", "parallel": "∥", "perp": "⊥",
+    "left": "", "right": "", "quad": " ", "qquad": "  ", "ldots": "...", "cdots": "...",
+    "displaystyle": "", "dfrac": "", "tfrac": "",
+}
+_FUNC_NAMES = "cos|sin|tan|cot|sec|csc|log|ln|min|max|arcsin|arccos|arctan"
+_SUPERSCRIPTS = {"2": "²", "3": "³"}
+
+
 def clean_math_text(text: str) -> str:
+    """Turn model output (possibly with LaTeX / markdown) into clean readable plain text."""
     if not text:
         return ""
     s = text
-    s = s.replace("\\r\\n", "\n").replace("\\n", "\n").replace("\\t", " ")
-    s = s.replace("$$", "").replace("$", "")
-    s = s.replace("\\pm", "±").replace("\\mp", "∓")
-    s = s.replace("\\pi", "π")
-    s = s.replace("\\theta", "θ").replace("\\alpha", "α").replace("\\beta", "β")
+    # Literal escaped newlines/tabs (but NEVER touch LaTeX like \neq, \theta, \times)
+    s = s.replace("\\r\\n", "\n")
+    s = re.sub(r"\\n(?![a-z])", "\n", s)
+    s = re.sub(r"\\t(?![a-z])", " ", s)
+
+    had_latex = "\\" in s
+    # Strip math delimiters only when they really wrap LaTeX, so "$5.00" survives
+    s = re.sub(r"\$\$(.+?)\$\$", r"\1", s, flags=re.DOTALL)
+    s = re.sub(r"\$([^$\n]*\\[^$\n]*)\$", r"\1", s)
+    s = s.replace("\\(", "").replace("\\)", "").replace("\\[", "").replace("\\]", "")
+
+    for _ in range(3):  # nested fractions / roots
+        s = re.sub(r"\\[dt]?frac\s*\{([^{}]*)\}\s*\{([^{}]*)\}",
+                   lambda m: "/".join(g if re.fullmatch(r"-?[\w.]+", g.strip()) else f"({g})" for g in (m.group(1), m.group(2))), s)
+        s = re.sub(r"\\sqrt\s*\{([^{}]*)\}", lambda m: "√" + (m.group(1) if re.fullmatch(r"\w+", m.group(1)) else f"({m.group(1)})"), s)
+        s = re.sub(r"\\(?:text|mathrm|textbf|mathbf|operatorname)\s*\{([^{}]*)\}", r"\1", s)
     s = s.replace("\\sqrt", "√")
-    s = s.replace("\\times", "×").replace("\\cdot", "·").replace("\\div", "/")
-    s = s.replace("\\le", "≤").replace("\\ge", "≥").replace("\\neq", "≠").replace("\\ne", "≠")
-    s = s.replace("\\approx", "≈").replace("\\rightarrow", "→").replace("\\Rightarrow", "⇒")
-    s = re.sub(r"\\(cos|sin|tan|cot|sec|csc|log|ln)\b", r"\1", s)
     s = re.sub(r"\^\s*\\circ", "°", s)
-    s = s.replace("\\circ", "°")
-    s = re.sub(r"\\frac\s*\{([^{}]+)\}\s*\{([^{}]+)\}", r"(\1)/(\2)", s)
-    s = re.sub(r"\\text\s*\{([^{}]+)\}", r"\1", s)
-    s = s.replace("{", "").replace("}", "")
+    s = re.sub(rf"\\({_FUNC_NAMES})\b", r"\1", s)
+    s = re.sub(r"\\([A-Za-z]+)\b", lambda m: _LATEX_SYMBOLS.get(m.group(1), m.group(1)), s)
+    s = re.sub(r"(?<=[\w)])\^\{?([23])\}?(?!\d)", lambda m: _SUPERSCRIPTS[m.group(1)], s)
+    s = re.sub(r"\^\{([^{}]+)\}", r"^(\1)", s)
+    s = re.sub(r"_\{([^{}]+)\}", r"_\1", s)
+    if had_latex:
+        s = s.replace("{", "").replace("}", "")
+    s = s.replace("\\\\", "\n").replace("\\,", " ").replace("\\ ", " ")
+
+    # Markdown → plain text (Telegram solution text is sent without parse mode)
+    s = re.sub(r"\*\*(.+?)\*\*", r"\1", s, flags=re.DOTALL)
+    s = re.sub(r"__(.+?)__", r"\1", s, flags=re.DOTALL)
+    s = s.replace("`", "")
+    s = re.sub(r"^\s{0,3}#{1,6}\s*", "", s, flags=re.MULTILINE)
+    s = re.sub(r"^\s*[\*\-]\s+", "• ", s, flags=re.MULTILINE)
+
+    s = re.sub(r"[ \t]+\n", "\n", s)
     s = re.sub(r"\n{3,}", "\n\n", s)
     return s.strip()
-
-
-def _extract_reply_if_raw_json(text: str) -> str:
-    """If a model returned raw JSON text accidentally, unwrap its 'reply' field cleanly."""
-    parsed = parse_json_safely(text)
-    if isinstance(parsed, dict) and isinstance(parsed.get("reply"), str) and parsed["reply"].strip():
-        return clean_math_text(parsed["reply"])
-    return clean_math_text(text)
-
-
-def _pdf_ascii_safe(text: str) -> str:
-    replacements = {
-        "±": "+/-",
-        "∓": "-/+",
-        "π": "pi",
-        "θ": "theta",
-        "α": "alpha",
-        "β": "beta",
-        "√": "sqrt",
-        "×": "x",
-        "·": "*",
-        "≤": "<=",
-        "≥": ">=",
-        "≠": "!=",
-        "≈": "~=",
-        "→": "->",
-        "⇒": "=>",
-        "°": " deg",
-        "²": "^2",
-        "³": "^3",
-        "₁": "_1",
-        "₂": "_2",
-        "—": "-",
-        "–": "-",
-        "“": '"',
-        "”": '"',
-        "’": "'",
-    }
-    s = clean_math_text(text)
-    for k, v in replacements.items():
-        s = s.replace(k, v)
-    return s.encode("latin-1", errors="replace").decode("latin-1")
 
 
 def parse_json_safely(raw_text: str) -> dict | None:
@@ -172,15 +179,39 @@ def parse_json_safely(raw_text: str) -> dict | None:
         return None
 
 
+def _extract_reply_if_raw_json(text: str) -> str:
+    """If a model returned raw JSON text accidentally, unwrap its 'reply' field cleanly."""
+    parsed = parse_json_safely(text)
+    if isinstance(parsed, dict) and isinstance(parsed.get("reply"), str) and parsed["reply"].strip():
+        return clean_math_text(parsed["reply"])
+    return clean_math_text(text)
+
+
+def _pdf_ascii_safe(text: str) -> str:
+    """Fallback only: used if no Unicode font could be found."""
+    replacements = {
+        "±": "+/-", "∓": "-/+", "π": "pi", "θ": "theta", "α": "alpha", "β": "beta", "√": "sqrt",
+        "×": "x", "·": "*", "÷": "/", "≤": "<=", "≥": ">=", "≠": "!=", "≈": "~=", "→": "->", "⇒": "=>",
+        "°": " deg", "²": "^2", "³": "^3", "₁": "_1", "₂": "_2", "—": "-", "–": "-", "“": '"', "”": '"',
+        "’": "'", "‘": "'", "•": "-", "∞": "inf", "∠": "angle ",
+    }
+    s = clean_math_text(text)
+    for k, v in replacements.items():
+        s = s.replace(k, v)
+    return s.encode("latin-1", errors="replace").decode("latin-1")
+
+
 def _parse_time_limit_seconds(text: str, default_sec: int = 180) -> int:
     low = (text or "").lower()
-    m_sec = re.search(r"(\d+)\s*(?:sec|secs|second|seconds|s)\b", low)
-    if m_sec:
-        return max(10, int(m_sec.group(1)))
-    m_min = re.search(r"(\d+)\s*(?:min|mins|minute|minutes|m)\b", low)
-    if m_min:
-        return max(10, int(m_min.group(1)) * 60)
-    return default_sec
+    total = 0
+    found = False
+    for m in re.finditer(r"(\d+)\s*(?:minutes?|mins?|m)\b", low):
+        total += int(m.group(1)) * 60
+        found = True
+    for m in re.finditer(r"(\d+)\s*(?:seconds?|secs?|s)\b", low):
+        total += int(m.group(1))
+        found = True
+    return max(10, total) if found else default_sec
 
 
 def _parse_publish_clock(text: str) -> str:
@@ -206,10 +237,16 @@ def _parse_target_date(text: str) -> str:
 # ================= GEMINI RETRY + FALLBACK HELPER =================
 def _is_transient_overload(err: Exception) -> bool:
     s = str(err).upper()
-    return any(k in s for k in ("503", "429", "500", "502", "504", "UNAVAILABLE", "OVERLOADED", "RESOURCE_EXHAUSTED"))
+    return any(k in s for k in ("503", "429", "500", "502", "504", "UNAVAILABLE", "OVERLOADED", "RESOURCE_EXHAUSTED", "TIMEOUT"))
 
 
-async def generate_with_retry(contents, config, retries: int = 6):
+def _is_model_problem(err: Exception) -> bool:
+    """Wrong / retired model name -> switch to the fallback model instead of crashing."""
+    s = str(err).upper()
+    return any(k in s for k in ("404", "NOT_FOUND", "IS NOT FOUND", "NOT SUPPORTED", "PERMISSION_DENIED"))
+
+
+async def generate_with_retry(contents, config, retries: int = 5, timeout: float = 150.0):
     if not ai_client:
         raise RuntimeError("GEMINI_API_KEY is not configured.")
 
@@ -218,167 +255,639 @@ async def generate_with_retry(contents, config, retries: int = 6):
         models_to_try.append(FALLBACK_MODEL)
 
     delays = [1.5, 3.0, 5.0, 8.0, 12.0, 15.0]
-    last_err = None
+    last_err: Exception | None = None
 
     for model_idx, mdl in enumerate(models_to_try):
+        has_fallback = model_idx < len(models_to_try) - 1
         max_attempts = retries if model_idx == 0 else 3
         for attempt in range(max_attempts):
             try:
-                return await ai_client.aio.models.generate_content(
-                    model=mdl,
-                    contents=contents,
-                    config=config,
+                return await asyncio.wait_for(
+                    ai_client.aio.models.generate_content(model=mdl, contents=contents, config=config),
+                    timeout=timeout,
                 )
             except Exception as e:
                 last_err = e
-                if _is_transient_overload(e) and attempt < max_attempts - 1:
-                    wait_s = delays[min(attempt, len(delays) - 1)]
-                    log.warning("Transient Gemini error on %s (attempt %d/%d): %s. Retrying in %.1fs...",
-                                mdl, attempt + 1, max_attempts, e, wait_s)
-                    await asyncio.sleep(wait_s)
-                    continue
-                if _is_transient_overload(e) and model_idx < len(models_to_try) - 1:
-                    log.warning("Switching from %s to fallback model %s due to overload.", mdl, models_to_try[model_idx + 1])
+                if _is_model_problem(e) and has_fallback:
+                    log.warning("Model %s unusable (%s). Switching to %s.", mdl, e, models_to_try[model_idx + 1])
                     break
+                if _is_transient_overload(e) or isinstance(e, asyncio.TimeoutError):
+                    if attempt < max_attempts - 1:
+                        wait_s = delays[min(attempt, len(delays) - 1)]
+                        log.warning("Transient Gemini error on %s (attempt %d/%d): %s. Retrying in %.1fs...",
+                                    mdl, attempt + 1, max_attempts, e, wait_s)
+                        await asyncio.sleep(wait_s)
+                        continue
+                    if has_fallback:
+                        log.warning("Switching from %s to fallback model %s due to overload.", mdl, models_to_try[model_idx + 1])
+                        break
                 raise
 
-    raise last_err
+    raise last_err or RuntimeError("Gemini request failed")
+
+
+# ================= DIAGRAM ENGINE (AI spec -> safe matplotlib drawing) =================
+DIAGRAM_PROMPT = """You are a math diagram planner for SAT tutoring. You receive an SAT question (image, PDF or text) and its solution.
+Decide whether ONE clean diagram would help a student understand the solution, and if so describe it as JSON.
+
+Output ONLY this JSON (omit unused keys):
+{
+  "needed": true | false,
+  "title": "short caption",
+  "axes": true | false,                  // true = coordinate plane with grid (graphs, coordinate geometry)
+  "xlim": [min, max], "ylim": [min, max],  // optional
+  "points":   [{"name": "A", "x": 0, "y": 0, "label": "optional text instead of name", "hide_label": false}],
+  "segments": [{"from": "A", "to": "B", "label": "5", "dashed": false, "color": "#2563EB"}],
+  "polygons": [["A", "B", "C"]],
+  "circles":  [{"cx": 0, "cy": 0, "r": 1, "label": "optional"}],
+  "angles":   [{"vertex": "B", "from": "A", "to": "C", "label": "60°"}],
+  "functions":[{"expr": "x**2 - 4*x + 3", "label": "y = x² − 4x + 3", "xmin": -2, "xmax": 6, "color": "#DC2626"}],
+  "texts":    [{"x": 1, "y": 2, "text": "note"}],
+  "bars":     {"labels": ["A", "B"], "values": [3, 5], "ylabel": "units"}
+}
+
+Rules:
+- needed=false for pure grammar/reading, simple arithmetic, or anything a picture would not clarify.
+- Use REAL numeric coordinates that match the problem exactly (lengths, angles, intercepts, vertices). Example: unit circle problem -> a circle centered (0,0) r=1 plus the relevant points, segments and angle arcs.
+- Geometry figures: place vertices so side lengths/angles in the problem are correct. Mark right angles with an angle of label "90°".
+- function expr: python-style math in x only: + - * / ** (or ^), sin cos tan sqrt log exp abs pi e. No other names.
+- At most 12 points. Keep labels short. Use plain text/unicode (°, π, √, ²) — no LaTeX, no $ signs.
+- Use "bars" only for bar-chart style data questions (then do not mix with other keys except title).
+- Draw only what the question needs; do not reveal extra information that is not in the problem."""
+
+
+def _num(v, default=None):
+    try:
+        f = float(v)
+        if math.isnan(f) or math.isinf(f) or abs(f) > 1e6:
+            return default
+        return f
+    except Exception:
+        return default
+
+
+def _diag_text(t) -> str:
+    s = clean_math_text(str(t or "")).replace("\n", " ")
+    return s.replace("$", r"\$")[:60]
+
+
+_MATH_FUNCS = {
+    "sin": "sin", "cos": "cos", "tan": "tan", "sqrt": "sqrt", "log": "log", "ln": "log", "exp": "exp",
+    "abs": "abs", "log10": "log10", "asin": "arcsin", "acos": "arccos", "atan": "arctan",
+}
+
+
+class _FloatConsts(ast.NodeTransformer):
+    def visit_Constant(self, node):
+        if isinstance(node.value, (int, float)) and not isinstance(node.value, bool):
+            return ast.copy_location(ast.Constant(value=float(node.value)), node)
+        return node
+
+
+def _safe_eval_function(expr: str, xs):
+    """Evaluate a user/AI supplied f(x) with a strict AST whitelist (no attribute access, no builtins)."""
+    import numpy as np
+
+    expr = (expr or "").strip()
+    expr = expr.split("=")[-1] if "=" in expr else expr
+    expr = expr.replace("^", "**").replace("−", "-").replace("×", "*").replace("π", "pi")
+    expr = re.sub(r"(?<=\d)\s*(?=[xa-z(])", "*", expr)
+    expr = re.sub(r"(?<=\))\s*(?=[x\d(a-z])", "*", expr)
+    expr = re.sub(r"(?<=\bx)\s*(?=[\d(])", "*", expr)
+    if len(expr) > 120:
+        raise ValueError("expression too long")
+    tree = ast.parse(expr, mode="eval")
+    allowed_nodes = (
+        ast.Expression, ast.BinOp, ast.UnaryOp, ast.Constant, ast.Name, ast.Call, ast.Load,
+        ast.Add, ast.Sub, ast.Mult, ast.Div, ast.Pow, ast.Mod, ast.USub, ast.UAdd,
+    )
+    for node in ast.walk(tree):
+        if not isinstance(node, allowed_nodes):
+            raise ValueError(f"disallowed syntax: {type(node).__name__}")
+        if isinstance(node, ast.Name) and node.id not in ("x", "pi", "e") and node.id not in _MATH_FUNCS:
+            raise ValueError(f"unknown name: {node.id}")
+        if isinstance(node, ast.Call):
+            if not isinstance(node.func, ast.Name) or node.func.id not in _MATH_FUNCS or node.keywords:
+                raise ValueError("disallowed call")
+    tree = ast.fix_missing_locations(_FloatConsts().visit(tree))
+    ns = {name: getattr(np, np_name) for name, np_name in _MATH_FUNCS.items()}
+    ns.update({"x": xs, "pi": math.pi, "e": math.e})
+    with np.errstate(all="ignore"):
+        result = eval(compile(tree, "<f>", "eval"), {"__builtins__": {}}, ns)  # noqa: S307 (whitelisted AST)
+    return np.broadcast_to(np.asarray(result, dtype=float), xs.shape)
+
+
+def render_diagram_png(spec: dict) -> bytes | None:
+    """Draw a diagram from a validated spec. Every element is drawn defensively so a bad item never kills the picture."""
+    import numpy as np
+
+    if not isinstance(spec, dict) or not spec.get("needed"):
+        return None
+    try:
+        with _render_lock:
+            fig = Figure(figsize=(6.4, 4.6), dpi=150)
+            ax = fig.add_subplot(111)
+            palette = ["#2563EB", "#DC2626", "#059669", "#D97706", "#7C3AED", "#0891B2"]
+
+            pts: dict[str, tuple[float, float]] = {}
+            for p in (spec.get("points") or [])[:12]:
+                if not isinstance(p, dict):
+                    continue
+                x, y, name = _num(p.get("x")), _num(p.get("y")), str(p.get("name", "")).strip()
+                if x is not None and y is not None and name:
+                    pts[name] = (x, y)
+
+            bars = spec.get("bars")
+            functions = [f for f in (spec.get("functions") or [])[:4] if isinstance(f, dict)]
+            circles = [c for c in (spec.get("circles") or [])[:4] if isinstance(c, dict)]
+            axes_on = bool(spec.get("axes")) or bool(functions) or bool(isinstance(bars, dict) and bars.get("values"))
+
+            if isinstance(bars, dict) and bars.get("values"):
+                labels = [_diag_text(l) for l in (bars.get("labels") or [])][:20]
+                vals = [_num(v, 0.0) for v in (bars.get("values") or [])][:20]
+                labels = (labels + [""] * len(vals))[: len(vals)]
+                rects = ax.bar(range(len(vals)), vals, color="#2563EB", width=0.6)
+                ax.set_xticks(range(len(vals)))
+                ax.set_xticklabels(labels, fontsize=9)
+                for r, v in zip(rects, vals):
+                    ax.annotate(f"{v:g}", (r.get_x() + r.get_width() / 2, r.get_height()), ha="center",
+                                va="bottom", fontsize=9, xytext=(0, 3), textcoords="offset points")
+                if bars.get("ylabel"):
+                    ax.set_ylabel(_diag_text(bars["ylabel"]), fontsize=9)
+                ax.grid(True, axis="y", linestyle="--", alpha=0.3)
+                if spec.get("title"):
+                    ax.set_title(_diag_text(spec["title"]), fontsize=11, fontweight="bold", pad=10)
+                buf = io.BytesIO()
+                fig.savefig(buf, format="png", bbox_inches="tight", facecolor="white")
+                return buf.getvalue()
+
+            # ---- bounds ----
+            xs_all = [p[0] for p in pts.values()]
+            ys_all = [p[1] for p in pts.values()]
+            for c in circles:
+                cx, cy, r = _num(c.get("cx"), 0.0), _num(c.get("cy"), 0.0), abs(_num(c.get("r"), 1.0))
+                xs_all += [cx - r, cx + r]
+                ys_all += [cy - r, cy + r]
+            fx_ranges = []
+            for f in functions:
+                lo, hi = _num(f.get("xmin")), _num(f.get("xmax"))
+                fx_ranges.append((lo if lo is not None else -6.0, hi if hi is not None else 6.0))
+            for lo, hi in fx_ranges:
+                xs_all += [lo, hi]
+
+            xlim = [_num(v) for v in (spec.get("xlim") or [])[:2]]
+            ylim = [_num(v) for v in (spec.get("ylim") or [])[:2]]
+
+            # ---- functions ----
+            fn_ys = []
+            for i, f in enumerate(functions):
+                try:
+                    lo, hi = fx_ranges[i]
+                    xs = np.linspace(lo, hi, 800)
+                    ys = _safe_eval_function(str(f.get("expr", "")), xs).copy()
+                    ys[np.abs(ys) > 1e4] = np.nan
+                    jumps = np.abs(np.diff(ys)) > 50
+                    ys[1:][jumps] = np.nan  # break lines at asymptotes
+                    color = f.get("color") if isinstance(f.get("color"), str) and re.fullmatch(r"#[0-9A-Fa-f]{6}", f.get("color")) else palette[i % len(palette)]
+                    ax.plot(xs, ys, color=color, linewidth=2.2, label=_diag_text(f.get("label") or f.get("expr")))
+                    fn_ys.append(ys[np.isfinite(ys)])
+                except Exception as e:
+                    log.warning("Diagram function skipped (%s): %s", f.get("expr"), e)
+            if fn_ys:
+                allv = np.concatenate([a for a in fn_ys if a.size]) if any(a.size for a in fn_ys) else np.array([])
+                if allv.size:
+                    lo_y, hi_y = np.percentile(allv, 1), np.percentile(allv, 99)
+                    ys_all += [float(lo_y), float(hi_y)]
+            if not xs_all:
+                xs_all, ys_all = [-1, 1], [-1, 1]
+            if not ys_all:
+                ys_all = [-1, 1]
+
+            def padded(vals, user):
+                if len(user) == 2 and user[0] is not None and user[1] is not None and user[0] < user[1]:
+                    return user[0], user[1]
+                lo, hi = min(vals), max(vals)
+                span = (hi - lo) or 2.0
+                return lo - span * 0.14, hi + span * 0.14
+
+            x0, x1 = padded(xs_all, xlim)
+            y0, y1 = padded(ys_all, ylim)
+            ax.set_xlim(x0, x1)
+            ax.set_ylim(y0, y1)
+            span = max(x1 - x0, y1 - y0)
+
+            if not functions:
+                ax.set_aspect("equal", adjustable="box")
+
+            # ---- polygons ----
+            for pg in (spec.get("polygons") or [])[:4]:
+                try:
+                    coords = [pts[n] for n in pg if n in pts]
+                    if len(coords) >= 3:
+                        ax.add_patch(Polygon(coords, closed=True, facecolor="#2563EB", alpha=0.10, edgecolor="#1D4ED8", linewidth=2))
+                except Exception:
+                    pass
+
+            # ---- circles ----
+            for i, c in enumerate(circles):
+                try:
+                    cx, cy, r = _num(c.get("cx"), 0.0), _num(c.get("cy"), 0.0), abs(_num(c.get("r"), 1.0))
+                    ax.add_patch(Circle((cx, cy), r, fill=False, edgecolor=palette[i % len(palette)], linewidth=2.2))
+                    if c.get("label"):
+                        ax.annotate(_diag_text(c["label"]), (cx, cy + r), xytext=(0, 5), textcoords="offset points",
+                                    ha="center", fontsize=9, color=palette[i % len(palette)])
+                except Exception:
+                    pass
+
+            # ---- segments ----
+            for s in (spec.get("segments") or [])[:20]:
+                try:
+                    a, b = pts[str(s.get("from"))], pts[str(s.get("to"))]
+                    col = s.get("color") if isinstance(s.get("color"), str) and re.fullmatch(r"#[0-9A-Fa-f]{6}", s.get("color")) else "#0F172A"
+                    ax.plot([a[0], b[0]], [a[1], b[1]], color=col, linewidth=1.8,
+                            linestyle="--" if s.get("dashed") else "-", zorder=3)
+                    if s.get("label"):
+                        ax.annotate(_diag_text(s["label"]), ((a[0] + b[0]) / 2, (a[1] + b[1]) / 2), xytext=(0, 6),
+                                    textcoords="offset points", ha="center", fontsize=9, color="#0F172A",
+                                    bbox=dict(boxstyle="round,pad=0.15", fc="white", ec="none", alpha=0.85), zorder=6)
+                except Exception:
+                    pass
+
+            # ---- angle arcs ----
+            for ang in (spec.get("angles") or [])[:6]:
+                try:
+                    v, a, c = pts[str(ang.get("vertex"))], pts[str(ang.get("from"))], pts[str(ang.get("to"))]
+                    a1 = math.atan2(a[1] - v[1], a[0] - v[0])
+                    a2 = math.atan2(c[1] - v[1], c[0] - v[0])
+                    sweep = (a2 - a1) % (2 * math.pi)
+                    if sweep > math.pi:
+                        a1, sweep = a2, 2 * math.pi - sweep
+                    r = span * 0.07
+                    label = _diag_text(ang.get("label"))
+                    if abs(math.degrees(sweep) - 90) < 0.6:
+                        u1 = (math.cos(a1), math.sin(a1))
+                        u2 = (math.cos(a1 + sweep), math.sin(a1 + sweep))
+                        sq = [(v[0] + r * u1[0], v[1] + r * u1[1]),
+                              (v[0] + r * (u1[0] + u2[0]), v[1] + r * (u1[1] + u2[1])),
+                              (v[0] + r * u2[0], v[1] + r * u2[1])]
+                        ax.plot([sq[0][0], sq[1][0], sq[2][0]], [sq[0][1], sq[1][1], sq[2][1]], color="#DC2626", linewidth=1.5, zorder=4)
+                    else:
+                        ax.add_patch(Arc(v, 2 * r, 2 * r, theta1=math.degrees(a1), theta2=math.degrees(a1 + sweep),
+                                         color="#DC2626", linewidth=1.6, zorder=4))
+                        if label:
+                            mid = a1 + sweep / 2
+                            ax.text(v[0] + r * 1.9 * math.cos(mid), v[1] + r * 1.9 * math.sin(mid), label, fontsize=9,
+                                    color="#DC2626", ha="center", va="center", fontweight="bold", zorder=6)
+                except Exception:
+                    pass
+
+            # ---- points ----
+            raw_points = [p for p in (spec.get("points") or [])[:12] if isinstance(p, dict)]
+            for p in raw_points:
+                name = str(p.get("name", "")).strip()
+                if name not in pts:
+                    continue
+                x, y = pts[name]
+                ax.scatter([x], [y], color="#DC2626", s=34, zorder=5)
+                if not p.get("hide_label"):
+                    txt = _diag_text(p.get("label") or name)
+                    ax.annotate(txt, (x, y), xytext=(6, 6), textcoords="offset points", fontsize=9.5,
+                                fontweight="bold", color="#0F172A", zorder=7,
+                                bbox=dict(boxstyle="round,pad=0.1", fc="white", ec="none", alpha=0.7))
+
+            for t in (spec.get("texts") or [])[:6]:
+                x, y = _num(t.get("x")), _num(t.get("y"))
+                if x is not None and y is not None:
+                    ax.text(x, y, _diag_text(t.get("text")), fontsize=9, color="#334155", zorder=7)
+
+            # ---- axes / grid ----
+            if axes_on:
+                ax.axhline(0, color="#64748B", linewidth=1)
+                ax.axvline(0, color="#64748B", linewidth=1)
+                ax.grid(True, linestyle="--", alpha=0.3)
+                ax.tick_params(labelsize=8)
+                if functions and any(f.get("label") or f.get("expr") for f in functions):
+                    ax.legend(fontsize=8, loc="best", framealpha=0.9)
+            else:
+                ax.axis("off")
+
+            if spec.get("title"):
+                ax.set_title(_diag_text(spec["title"]), fontsize=11, fontweight="bold", pad=10)
+
+            buf = io.BytesIO()
+            fig.savefig(buf, format="png", bbox_inches="tight", facecolor="white")
+            return buf.getvalue()
+    except Exception:
+        log.exception("Diagram rendering failed")
+        return None
+
+
+async def make_diagram_png(parts: list, problem_text: str, solution_text: str) -> bytes | None:
+    """Ask Gemini for a diagram spec (only if useful) and render it. Never raises."""
+    if not ai_client:
+        return None
+    try:
+        contents = list(parts)
+        contents.append(
+            f"SAT question text (may be empty if it is in the attachment): {problem_text or '(see attachment)'}\n\n"
+            f"SOLUTION:\n{solution_text[:6000]}"
+        )
+        resp = await generate_with_retry(
+            contents=contents,
+            config=types.GenerateContentConfig(
+                system_instruction=DIAGRAM_PROMPT,
+                response_mime_type="application/json",
+                temperature=0.1,
+            ),
+            retries=2,
+            timeout=60,
+        )
+        spec = parse_json_safely(resp.text or "")
+        if not spec or not spec.get("needed"):
+            return None
+        return await asyncio.to_thread(render_diagram_png, spec)
+    except Exception:
+        log.exception("Diagram generation skipped")
+        return None
 
 
 # ================= PDF SOLUTION GENERATOR =================
-def _render_unit_circle_plot_path() -> str | None:
+def _find_unicode_fonts() -> tuple[str, str] | None:
+    """DejaVu ships inside matplotlib, so Unicode math (π √ ² ° ≤ …) works with zero extra installs."""
+    candidates = []
     try:
-        fig, ax = plt.subplots(figsize=(4.6, 4.6), dpi=130)
-        ax.set_aspect("equal")
-
-        angles = [i * 2 * math.pi / 360 for i in range(361)]
-        ax.plot([math.cos(a) for a in angles], [math.sin(a) for a in angles], color="#2563EB", linewidth=2.0)
-
-        ax.axhline(0, color="#64748B", linewidth=1)
-        ax.axvline(0, color="#64748B", linewidth=1)
-
-        y_val = math.sqrt(3) / 2
-        ax.scatter([0, 1, 0.5, 0.5], [0, 0, y_val, -y_val], color="#DC2626", zorder=5)
-        ax.plot([0, 1], [0, 0], linestyle="--", color="#0F172A", linewidth=1.2)
-        ax.plot([0, 0.5], [0, y_val], color="#059669", linewidth=1.5)
-        ax.plot([0, 0.5], [0, -y_val], color="#D97706", linewidth=1.5)
-        ax.plot([0.5, 0.5], [-y_val, y_val], linestyle=":", color="#475569", linewidth=1.2)
-
-        ax.text(0.04, -0.15, "Q(0,0)", fontsize=9, fontweight="bold", color="#0F172A")
-        ax.text(1.04, 0.04, "P(1,0)", fontsize=9, fontweight="bold", color="#0F172A")
-        ax.text(0.55, y_val + 0.05, "R1(1/2, +sqrt(3)/2)\ntheta = +pi/3", fontsize=8, color="#059669")
-        ax.text(0.55, -y_val - 0.21, "R2(1/2, -sqrt(3)/2)\ntheta = -pi/3", fontsize=8, color="#D97706")
-
-        ax.set_xlim(-1.35, 1.58)
-        ax.set_ylim(-1.35, 1.35)
-        ax.set_title("Unit Circle: cos(theta) = 1/2  =>  theta = +/- pi/3 + 2*pi*k", fontsize=9.5, pad=8)
-        ax.grid(True, linestyle="--", alpha=0.3)
-
-        tmp_img = tempfile.NamedTemporaryFile(suffix=".png", delete=False)
-        tmp_img_path = tmp_img.name
-        tmp_img.close()
-        plt.tight_layout()
-        plt.savefig(tmp_img_path, format="png")
-        plt.close(fig)
-        return tmp_img_path
+        candidates.append(os.path.join(matplotlib.get_data_path(), "fonts", "ttf"))
     except Exception:
-        log.exception("Failed to render unit circle diagram for PDF")
+        pass
+    candidates += ["/usr/share/fonts/truetype/dejavu", "/usr/share/fonts/dejavu"]
+    for d in candidates:
+        reg, bold = os.path.join(d, "DejaVuSans.ttf"), os.path.join(d, "DejaVuSans-Bold.ttf")
+        if os.path.exists(reg) and os.path.exists(bold):
+            return reg, bold
+    return None
+
+
+_SECTION_STYLES = {
+    # key: (title, text colour, box fill or None)
+    "problem overview": ("Problem Overview", (51, 65, 85), None),
+    "solution steps": ("Solution Steps", (3, 105, 161), None),
+    "checking choices": ("Checking Choices", (109, 40, 217), None),
+    "final answer": ("Final Answer", (21, 128, 61), (220, 252, 231)),
+    "sat tip": ("SAT Tip", (180, 83, 9), (254, 243, 199)),
+    "document summary": ("Document Summary", (3, 105, 161), None),
+    "key points": ("Key Points", (109, 40, 217), None),
+    "questions found": ("Questions Found", (3, 105, 161), None),
+    "answers": ("Answers", (21, 128, 61), (220, 252, 231)),
+    "issues": ("Issues & Notes", (185, 28, 28), (254, 226, 226)),
+}
+_HEADING_RE = re.compile(r"^\s*(" + "|".join(re.escape(k) for k in _SECTION_STYLES) + r")\s*:?\s*(.*)$", re.IGNORECASE)
+
+
+def _split_sections(text: str) -> list[tuple[str | None, list[str]]]:
+    sections: list[tuple[str | None, list[str]]] = [(None, [])]
+    for raw in text.splitlines():
+        line = raw.rstrip()
+        m = _HEADING_RE.match(line)
+        if m:
+            sections.append((m.group(1).lower(), []))
+            if m.group(2).strip():
+                sections[-1][1].append(m.group(2).strip())
+            continue
+        sections[-1][1].append(line)
+    return [s for s in sections if s[0] or any(l.strip() for l in s[1])]
+
+
+class _SolutionPDF(FPDF):
+    def footer(self):
+        self.set_y(-12)
+        self.set_font(self.base_font, "", 8)
+        self.set_text_color(100, 116, 139)
+        self.cell(0, 8, f"SAT 800 League  |  Page {self.page_no()}/{{nb}}", align="C")
+
+
+def _prep_image(img_bytes: bytes, max_px: int = 1400) -> tuple[bytes, float] | None:
+    """Normalise any image to a reasonably sized RGB JPEG. Returns (bytes, aspect = h/w)."""
+    try:
+        im = Image.open(io.BytesIO(img_bytes))
+        im = im.convert("RGB")
+        if max(im.size) > max_px:
+            im.thumbnail((max_px, max_px))
+        out = io.BytesIO()
+        im.save(out, format="JPEG", quality=88)
+        return out.getvalue(), im.size[1] / im.size[0]
+    except Exception:
+        log.exception("Could not prepare image for PDF")
         return None
 
 
-def build_solution_pdf(solution_text: str, problem_context: str) -> bytes | None:
-    """Generates a clean PDF file containing step-by-step SAT solution and diagram when applicable."""
-    diag_path = None
-    try:
-        pdf = FPDF(orientation="P", unit="mm", format="A4")
-        pdf.set_auto_page_break(auto=True, margin=15)
-        pdf.add_page()
+def _build_pdf(solution_text: str, problem_text: str, problem_image: bytes | None,
+               diagram_png: bytes | None, title: str, minimal: bool) -> bytes:
+    fonts = None if minimal else _find_unicode_fonts()
+    pdf = _SolutionPDF(orientation="P", unit="mm", format="A4")
+    pdf.set_auto_page_break(auto=True, margin=16)
+    pdf.set_margins(15, 15, 15)
+    pdf.set_title(title)
+    pdf.set_author("SAT 800 League")
+    pdf.alias_nb_pages()
 
-        pdf.set_fill_color(15, 23, 42)
-        pdf.set_text_color(255, 255, 255)
-        pdf.set_font("Helvetica", "B", 15)
-        pdf.cell(0, 12, _pdf_ascii_safe("SAT 800 LEAGUE - STEP-BY-STEP SOLUTION"), ln=True, align="C", fill=True)
-        pdf.ln(4)
+    if fonts:
+        pdf.add_font("DejaVu", "", fonts[0])
+        pdf.add_font("DejaVu", "B", fonts[1])
+        pdf.base_font = "DejaVu"
+        T = lambda s: clean_math_text(s)  # noqa: E731
+    else:
+        pdf.base_font = "Helvetica"
+        T = _pdf_ascii_safe  # noqa: E731
 
-        combined_ctx = f"{problem_context}\n{solution_text}".lower()
-        if any(k in combined_ctx for k in ("unit circle", "radians", "pqr", "cos", "sin", "angle", "circle")):
-            diag_path = _render_unit_circle_plot_path()
-            if diag_path and os.path.exists(diag_path):
-                x_pos = (210 - 95) / 2
-                pdf.image(diag_path, x=x_pos, w=95)
-                pdf.ln(4)
+    pdf.add_page()
+    content_w = pdf.w - pdf.l_margin - pdf.r_margin
 
-        pdf.set_text_color(15, 23, 42)
-        for raw_line in _extract_reply_if_raw_json(solution_text).splitlines():
-            line = raw_line.replace("**", "").replace("*", "").replace("`", "").strip()
-            if not line:
-                pdf.ln(2)
-                continue
-            safe_line = _pdf_ascii_safe(line)
-            is_heading = (
-                line.endswith(":")
-                or any(k in line.lower() for k in ("solution steps", "checking choices", "final answer", "sat tip", "problem overview"))
-            )
-            if is_heading:
-                pdf.set_font("Helvetica", "B", 11.5)
-                pdf.set_text_color(3, 105, 161)
-                pdf.multi_cell(0, 6.5, safe_line)
-                pdf.set_text_color(15, 23, 42)
+    # ---- header band ----
+    pdf.set_fill_color(15, 23, 42)
+    pdf.rect(0, 0, pdf.w, 24, "F")
+    pdf.set_xy(pdf.l_margin, 5)
+    pdf.set_text_color(255, 255, 255)
+    pdf.set_font(pdf.base_font, "B", 15)
+    pdf.cell(content_w, 8, T(title), new_x="LMARGIN", new_y="NEXT")
+    pdf.set_font(pdf.base_font, "", 8.5)
+    pdf.set_text_color(148, 163, 184)
+    pdf.cell(content_w, 5, f"SAT 800 League  |  {datetime.now(timezone.utc):%Y-%m-%d %H:%M UTC}", new_x="LMARGIN", new_y="NEXT")
+    pdf.set_y(30)
+
+    def ensure_space(h: float):
+        if pdf.get_y() + h > pdf.page_break_trigger:
+            pdf.add_page()
+
+    def heading(text: str, color=(3, 105, 161)):
+        ensure_space(14)
+        pdf.ln(2)
+        pdf.set_font(pdf.base_font, "B", 12.5)
+        pdf.set_text_color(*color)
+        pdf.cell(content_w, 7, T(text), new_x="LMARGIN", new_y="NEXT")
+        pdf.set_draw_color(*color)
+        pdf.set_line_width(0.4)
+        pdf.line(pdf.l_margin, pdf.get_y(), pdf.l_margin + content_w, pdf.get_y())
+        pdf.ln(2.5)
+
+    def paragraph(text: str, size=10.5, bold=False, color=(15, 23, 42), indent=0.0, lh=5.8):
+        pdf.set_font(pdf.base_font, "B" if bold else "", size)
+        pdf.set_text_color(*color)
+        pdf.set_x(pdf.l_margin + indent)
+        try:
+            pdf.multi_cell(content_w - indent, lh, T(text), new_x="LMARGIN", new_y="NEXT")
+        except Exception:
+            # e.g. one giant unbreakable token: hard-wrap it and retry
+            pdf.set_x(pdf.l_margin + indent)
+            safe = re.sub(r"(\S{60})", r"\1 ", T(text))
+            pdf.multi_cell(content_w - indent, lh, safe, new_x="LMARGIN", new_y="NEXT")
+
+    def boxed(lines: list[str], fill, color, size=11):
+        text = T("\n".join(l for l in lines if l.strip()))
+        if not text:
+            return
+        pdf.set_font(pdf.base_font, "B" if size > 11 else "", size)
+        pad, lh = 3.0, 6.2
+        n_lines = len(pdf.multi_cell(content_w - 2 * pad, lh, text, dry_run=True, output="LINES"))
+        h = n_lines * lh + 2 * pad
+        ensure_space(h + 2)
+        y = pdf.get_y()
+        pdf.set_fill_color(*fill)
+        pdf.rect(pdf.l_margin, y, content_w, h, "F")
+        pdf.set_fill_color(*color)
+        pdf.rect(pdf.l_margin, y, 1.6, h, "F")
+        pdf.set_xy(pdf.l_margin + pad + 1.5, y + pad)
+        pdf.set_text_color(*color)
+        pdf.multi_cell(content_w - 2 * pad - 1.5, lh, text, new_x="LMARGIN", new_y="NEXT")
+        pdf.set_y(y + h + 2)
+
+    def place_image(img_bytes: bytes, max_w: float, max_h: float, border=True):
+        prepped = _prep_image(img_bytes)
+        if not prepped:
+            return
+        data, aspect = prepped
+        w = min(max_w, content_w)
+        h = w * aspect
+        if h > max_h:
+            h, w = max_h, max_h / aspect
+        ensure_space(h + 4)
+        x = pdf.l_margin + (content_w - w) / 2
+        y = pdf.get_y()
+        pdf.image(io.BytesIO(data), x=x, y=y, w=w, h=h)
+        if border:
+            pdf.set_draw_color(203, 213, 225)
+            pdf.set_line_width(0.3)
+            pdf.rect(x, y, w, h)
+        pdf.set_y(y + h + 3)
+
+    # ---- the problem ----
+    typed = (problem_text or "").strip()
+    typed_is_default = typed.lower().startswith("solve this sat question")
+    if problem_image or (typed and not typed_is_default):
+        heading("Problem", (51, 65, 85))
+        if problem_image and not minimal:
+            place_image(problem_image, max_w=150, max_h=85)
+        if typed and not typed_is_default:
+            paragraph(typed[:1500], size=10, color=(51, 65, 85))
+
+    # ---- diagram ----
+    if diagram_png and not minimal:
+        heading("Diagram", (3, 105, 161))
+        place_image(diagram_png, max_w=125, max_h=95, border=False)
+
+    # ---- solution body ----
+    for key, lines in _split_sections(clean_math_text(solution_text)):
+        title_txt, color, fill = _SECTION_STYLES.get(key, (None, (3, 105, 161), None)) if key else (None, (3, 105, 161), None)
+        body = [l for l in lines]
+        if title_txt:
+            if fill is None:
+                heading(title_txt, color)
             else:
-                pdf.set_font("Helvetica", "", 10.5)
-                pdf.multi_cell(0, 6, safe_line)
+                ensure_space(24)
+                pdf.ln(2)
+                pdf.set_font(pdf.base_font, "B", 12.5)
+                pdf.set_text_color(*color)
+                pdf.cell(content_w, 7, T(title_txt), new_x="LMARGIN", new_y="NEXT")
+                pdf.ln(0.5)
+        if fill is not None:
+            boxed(body, fill, color, size=12 if key in ("final answer", "answers") else 10.5)
+            continue
+        for raw in body:
+            line = raw.strip()
+            if not line:
+                pdf.ln(1.8)
+                continue
+            is_step = bool(re.match(r"^(step\s*\d+|\d+[.)]\s)", line, re.IGNORECASE))
+            is_bullet = line.startswith("•")
+            if is_step:
+                pdf.ln(1)
+                paragraph(line, bold=False, indent=0)
+            elif is_bullet:
+                paragraph(line, indent=4)
+            else:
+                paragraph(line)
+        pdf.ln(1)
 
-        pdf_out = pdf.output(dest="S")
-        if isinstance(pdf_out, (bytes, bytearray)):
-            return bytes(pdf_out)
-        return pdf_out.encode("latin-1")
-    except Exception:
-        log.exception("Failed to build solution PDF")
-        return None
-    finally:
-        if diag_path and os.path.exists(diag_path):
-            try:
-                os.remove(diag_path)
-            except Exception:
-                pass
+    out = pdf.output()
+    return bytes(out)
+
+
+def build_solution_pdf(solution_text: str, problem_text: str = "", problem_image: bytes | None = None,
+                       diagram_png: bytes | None = None, title: str = "SAT Step-by-Step Solution") -> bytes | None:
+    """Never silently fail: try the rich layout first, then a minimal one."""
+    for minimal in (False, True):
+        try:
+            with _render_lock:
+                return _build_pdf(solution_text, problem_text, problem_image, diagram_png, title, minimal)
+        except Exception:
+            log.exception("PDF build failed (minimal=%s)", minimal)
+    return None
 
 
 # ================= GITHUB API HELPERS =================
-async def github_get_file(file_path: str) -> tuple[str, str]:
-    clean_path = file_path.strip().lstrip("/")
-    url = "[https://api.github.com/repos/](https://api.github.com/repos/)" + GITHUB_REPO + "/contents/" + clean_path + "?ref=" + GITHUB_BRANCH
-    headers = {
+GITHUB_API = "https://api.github.com/repos/"
+
+
+def _gh_headers() -> dict:
+    return {
         "Authorization": f"Bearer {GITHUB_TOKEN}",
         "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
     }
-    async with aiohttp.ClientSession() as session:
-        async with session.get(url, headers=headers) as resp:
+
+
+async def github_get_file(file_path: str) -> tuple[str, str]:
+    clean_path = file_path.strip().lstrip("/")
+    url = f"{GITHUB_API}{GITHUB_REPO}/contents/{clean_path}?ref={GITHUB_BRANCH}"
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30)) as session:
+        async with session.get(url, headers=_gh_headers()) as resp:
             if resp.status != 200:
                 err = await resp.text()
-                raise RuntimeError(f"GitHub GET {clean_path} failed ({resp.status}): {err}")
+                raise RuntimeError(f"GitHub GET {clean_path} failed ({resp.status}): {err[:300]}")
             data = await resp.json()
-            content = base64.b64decode(data["content"]).decode("utf-8")
-            return content, data["sha"]
+            if data.get("encoding") != "base64" or not data.get("content"):
+                # files > 1 MB come back without inline content: fetch raw
+                raw_headers = dict(_gh_headers(), Accept="application/vnd.github.raw+json")
+                async with session.get(url, headers=raw_headers) as raw:
+                    if raw.status != 200:
+                        raise RuntimeError(f"GitHub RAW {clean_path} failed ({raw.status})")
+                    return await raw.text(), data["sha"]
+            return base64.b64decode(data["content"]).decode("utf-8"), data["sha"]
 
 
 async def github_update_file(file_path: str, new_content: str, sha: str, commit_msg: str) -> str:
     clean_path = file_path.strip().lstrip("/")
-    url = "[https://api.github.com/repos/](https://api.github.com/repos/)" + GITHUB_REPO + "/contents/" + clean_path
-    headers = {
-        "Authorization": f"Bearer {GITHUB_TOKEN}",
-        "Accept": "application/vnd.github+json",
-    }
+    url = f"{GITHUB_API}{GITHUB_REPO}/contents/{clean_path}"
     payload = {
         "message": commit_msg,
         "content": base64.b64encode(new_content.encode("utf-8")).decode("utf-8"),
         "sha": sha,
         "branch": GITHUB_BRANCH,
     }
-    async with aiohttp.ClientSession() as session:
-        async with session.put(url, headers=headers, json=payload) as resp:
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=30)) as session:
+        async with session.put(url, headers=_gh_headers(), json=payload) as resp:
             if resp.status not in (200, 201):
                 err = await resp.text()
-                raise RuntimeError(f"GitHub PUT {clean_path} failed ({resp.status}): {err}")
+                raise RuntimeError(f"GitHub PUT {clean_path} failed ({resp.status}): {err[:300]}")
             data = await resp.json()
             return data["commit"]["html_url"]
 
@@ -387,14 +896,10 @@ async def github_list_files() -> list[str]:
     default_files = ["bot.py", "db.py", "config.py", "scoring.py", "card.py", "requirements.txt"]
     if not GITHUB_TOKEN:
         return default_files
-    url = "[https://api.github.com/repos/](https://api.github.com/repos/)" + GITHUB_REPO + "/git/trees/" + GITHUB_BRANCH + "?recursive=1"
-    headers = {
-        "Authorization": f"Bearer {GITHUB_TOKEN}",
-        "Accept": "application/vnd.github+json",
-    }
+    url = f"{GITHUB_API}{GITHUB_REPO}/git/trees/{GITHUB_BRANCH}?recursive=1"
     try:
-        async with aiohttp.ClientSession() as session:
-            async with session.get(url, headers=headers) as resp:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=20)) as session:
+            async with session.get(url, headers=_gh_headers()) as resp:
                 if resp.status != 200:
                     return default_files
                 data = await resp.json()
@@ -407,18 +912,39 @@ async def github_list_files() -> list[str]:
 
 # ================= STUDENT AI TUTOR (100% ENGLISH) =================
 STUDENT_SYSTEM_PROMPT = """You are an elite SAT Math & English Support Tutor for 'SAT 800 League'.
-Your job is to solve EVERY SAT question (Math, Reading, Writing, geometry, trigonometry, algebra, word problems) accurately and clearly.
+Your job is to solve EVERY SAT question (Math, Reading, Writing, geometry, trigonometry, algebra, word problems, data analysis) accurately and clearly.
+The question may arrive as text, a photo, or a PDF. If a PDF/photo contains several questions, solve each one in order (Question 1, Question 2, ...).
 
 STRICT RULES:
 1. ALWAYS respond 100% in clear, concise, encouraging academic ENGLISH — even if the user writes in Uzbek, Russian, or any other language.
 2. NEVER write LaTeX commands like $, $$, \\frac, \\pm, \\pi, \\text, \\div, \\cos, \\sin, or \\circ. Always write plain readable math using ±, π, √, ², °, cos, sin, ×, /.
-3. NEVER output JSON, code blocks, or escaped \\n strings. Always write clean readable plain text with real line breaks.
+3. NEVER output JSON, code blocks, markdown headings or escaped \\n strings. Plain text with real line breaks only.
 4. Before stating the final answer, check EVERY option (A, B, C, D) carefully with exact arithmetic so your final letter/value is 100% consistent with your steps.
-5. Keep the structure clear and easy to scan:
-   Solution Steps:
-   Checking Choices:
-   Final Answer:
-   SAT Tip:"""
+5. If the image/PDF is unreadable or no question is visible, say so in one sentence and ask for a clearer photo.
+6. Use EXACTLY this structure (the headings are parsed automatically):
+Solution Steps:
+Step 1 ...
+Step 2 ...
+Checking Choices:
+A) ... 
+B) ...
+Final Answer:
+(the letter and/or exact value on one clear line)
+SAT Tip:
+(one short, useful tip)"""
+
+DOC_ANALYSIS_PROMPT = """You are an expert analyst for the 'SAT 800 League' team. Analyse the attached document (PDF/image) thoroughly.
+Reply in plain English text (no markdown symbols, no LaTeX, no JSON) using EXACTLY these headings:
+Document Summary:
+(3-6 sentences: what the document is and its purpose)
+Key Points:
+(bullet lines starting with •)
+Questions Found:
+(list every SAT-style question found with its number; write "None" if there are none)
+Answers:
+(the verified answer for each question found, one per line, e.g. "Q1: B — short reason"; write "None" if no questions)
+Issues:
+(errors, ambiguities, typos or missing information you noticed; write "None" if everything looks fine)"""
 
 
 # ================= ADMIN AI DEVELOPER & CONTROLLER =================
@@ -438,8 +964,8 @@ def generate_stats_report() -> str:
         "📊 **SAT AI Support — Usage & Participants Report**\n",
         f"👥 **Total Students Using Support:** {total_students}",
         f"🔥 **Active in Last 24 Hours:** {active_24h}",
-        f"💬 **Total Questions Solved:** {total_msgs} ({total_photos} image problems)\n",
-        "📋 **Participants List:**"
+        f"💬 **Total Questions Solved:** {total_msgs} ({total_photos} image/PDF problems)\n",
+        "📋 **Participants List:**",
     ]
     if not recent:
         lines.append("No students have messaged the support account yet.")
@@ -447,20 +973,30 @@ def generate_stats_report() -> str:
         for i, r in enumerate(recent, 1):
             uname = f" (@{r['username']})" if r["username"] else ""
             dt = datetime.fromtimestamp(r["last_seen"], tz=timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
-            lines.append(f"{i}. **{r['full_name']}**{uname} — {r['msg_count']} msgs ({r['photo_count']} imgs) · Last: {dt}")
+            lines.append(f"{i}. **{r['full_name']}**{uname} — {r['msg_count']} msgs ({r['photo_count']} files) · Last: {dt}")
 
     return "\n".join(lines)
+
+
+async def ask_main_bot(command: str, timeout: int = 20) -> str | None:
+    """Send a command to the main bot and wait for ITS reply (never reads stale messages)."""
+    async with tg_client.conversation(MAIN_BOT_USERNAME, timeout=timeout, total_timeout=timeout) as conv:
+        await conv.send_message(command)
+        resp = await conv.get_response()
+        return resp.raw_text or ""
 
 
 async def fetch_main_bot_queue_status() -> str:
     if not MAIN_BOT_USERNAME:
         return "⚠️ `MAIN_BOT_USERNAME` is not set in Render environment variables."
-    await tg_client.send_message(MAIN_BOT_USERNAME, "/queue")
-    await asyncio.sleep(1.5)
-    async for msg in tg_client.iter_messages(MAIN_BOT_USERNAME, limit=5):
-        if msg.out is False and msg.raw_text:
-            return f"📋 **Main Bot ({MAIN_BOT_USERNAME}) Queue & Questions:**\n\n{msg.raw_text}"
-    return f"ℹ️ Sent `/queue` to `{MAIN_BOT_USERNAME}`, but no reply was received yet."
+    try:
+        reply = await ask_main_bot("/queue")
+    except asyncio.TimeoutError:
+        return f"ℹ️ Sent `/queue` to `{MAIN_BOT_USERNAME}`, but no reply arrived within 20 seconds."
+    except Exception as e:
+        log.exception("queue status failed")
+        return f"❌ Could not reach `{MAIN_BOT_USERNAME}`: `{e}`"
+    return f"📋 **Main Bot ({MAIN_BOT_USERNAME}) Queue & Questions:**\n\n{reply}"
 
 
 def _build_router_prompt() -> str:
@@ -473,7 +1009,7 @@ Current UTC date: {today_str} (Tomorrow UTC: {tomorrow_str}).
 
 Determine what the Admin wants to do and output ONLY valid JSON:
 {{
-  "intent": "edit_github_code" | "add_sat_question" | "publish_question" | "check_posted_questions" | "solve_for_admin" | "show_stats" | "chat",
+  "intent": "edit_github_code" | "add_sat_question" | "publish_question" | "check_posted_questions" | "solve_for_admin" | "analyze_document" | "show_stats" | "chat",
   "target_file": "bot.py",
   "reply": "Clear English message to the admin",
   "question_data": {{
@@ -486,7 +1022,8 @@ Determine what the Admin wants to do and output ONLY valid JSON:
 }}
 
 Guidelines:
-- Choose "solve_for_admin" when the Admin asks for the answer/solution/explanation of a question (e.g. "give me answer", "solve this", "javobini top").
+- Choose "solve_for_admin" when the Admin asks for the answer/solution/explanation of a question (e.g. "give me answer", "solve this", "javobini top", "yechib ber").
+- Choose "analyze_document" when the Admin sends a PDF/image and asks to analyse / check / summarise / review it ("tahlil qil", "analyze", "check this pdf") and does NOT ask to change code.
 - Choose "add_sat_question" when the Admin sends an SAT problem (image or text, including a previously sent image) and asks to add/put/schedule it (today -> {today_str}, tomorrow -> {tomorrow_str}, time like "60 sec" -> 60, clock like "20:41" -> "20:41"). Carefully solve the problem and verify choices A, B, C, D before setting "answer".
 - Choose "publish_question" when the Admin asks to publish / open / post a queued SAT question immediately right now.
 - Choose "check_posted_questions" when the Admin asks which questions are posted/queued/scheduled on the main bot.
@@ -495,7 +1032,7 @@ Guidelines:
 - Choose "chat" for general questions or follow-ups."""
 
 
-CODE_EDITOR_PROMPT = """You are an expert Python & aiogram 3 developer modifying a file in the GitHub repository.
+CODE_EDITOR_PROMPT = """You are an expert Python developer modifying a file in the GitHub repository of a Telegram bot.
 You will be given:
 1. The current full source code of the target file.
 2. The Admin's instruction (and optionally an attached PDF or image specification).
@@ -510,91 +1047,220 @@ Your task:
 }"""
 
 
-async def _send_solution_with_pdf(chat_id: int, reply_to_id: int | None, sol_text: str, problem_context: str):
-    clean_sol = _extract_reply_if_raw_json(sol_text) or "Could not generate solution."
-    sol_pdf = build_solution_pdf(clean_sol, problem_context)
-    if sol_pdf:
-        pdf_file = io.BytesIO(sol_pdf)
-        pdf_file.name = "SAT_Solution.pdf"
-        await tg_client.send_file(chat_id, pdf_file, caption="📄 Step-by-Step SAT Solution (PDF)")
-    for chunk in [clean_sol[i:i + 4000] for i in range(0, len(clean_sol), 4000)]:
-        if reply_to_id:
-            await tg_client.send_message(chat_id, chunk, reply_to=reply_to_id)
-        else:
-            await tg_client.send_message(chat_id, chunk)
+# ================= MEDIA EXTRACTION =================
+class Media:
+    def __init__(self):
+        self.parts: list = []          # Gemini parts
+        self.image_bytes: bytes | None = None   # first image (for PDF embedding / forwarding)
+        self.is_pdf = False
+        self.error: str = ""
+
+    @property
+    def present(self) -> bool:
+        return bool(self.parts)
 
 
+async def extract_media(event) -> Media:
+    """Photos, images sent as files, and PDFs -> Gemini parts."""
+    m = Media()
+    doc = event.document
+    try:
+        if event.photo:
+            data = await event.download_media(bytes)
+            if data:
+                m.image_bytes = data
+                m.parts.append(types.Part.from_bytes(data=data, mime_type="image/jpeg"))
+        elif doc is not None:
+            mime = (doc.mime_type or "").lower()
+            size = getattr(doc, "size", 0) or 0
+            is_sticker = bool(getattr(event, "sticker", None))
+            if is_sticker:
+                return m
+            if mime == "application/pdf" or mime.startswith("image/"):
+                if size > MAX_UPLOAD_MB * 1024 * 1024:
+                    m.error = f"⚠️ That file is larger than {MAX_UPLOAD_MB} MB. Please send a smaller PDF or split it."
+                    return m
+                data = await event.download_media(bytes)
+                if data:
+                    m.parts.append(types.Part.from_bytes(data=data, mime_type=mime))
+                    if mime == "application/pdf":
+                        m.is_pdf = True
+                    else:
+                        m.image_bytes = data
+    except Exception:
+        log.exception("Media extraction failed")
+        m.error = "⚠️ I couldn't download that file. Please try sending it again."
+    return m
+
+
+# ================= SOLUTION DELIVERY (TEXT + DIAGRAM + PDF) =================
+def _chunk_text(text: str, limit: int = 4000) -> list[str]:
+    chunks, buf = [], ""
+    for line in text.splitlines(keepends=True):
+        if len(buf) + len(line) > limit and buf:
+            chunks.append(buf)
+            buf = ""
+        while len(line) > limit:
+            chunks.append(line[:limit])
+            line = line[limit:]
+        buf += line
+    if buf.strip():
+        chunks.append(buf)
+    return chunks or [text[:limit]]
+
+
+def _final_answer_line(solution: str) -> str:
+    for key, lines in _split_sections(solution):
+        if key in ("final answer", "answers"):
+            for l in lines:
+                if l.strip():
+                    return l.strip()[:200]
+    return ""
+
+
+async def solve_and_deliver(chat_id: int, reply_to_id: int | None, parts: list, prompt_text: str,
+                            problem_image: bytes | None, history: list | None = None,
+                            system_prompt: str = STUDENT_SYSTEM_PROMPT,
+                            pdf_title: str = "SAT Step-by-Step Solution") -> tuple[str, bool]:
+    """Solve -> send text immediately -> build diagram + PDF -> send PDF. Returns (reply_text, ok)."""
+    user_parts = list(parts)
+    user_parts.append(types.Part.from_text(text=prompt_text))
+    contents = list(history or [])
+    contents.append(types.Content(role="user", parts=user_parts))
+
+    try:
+        async with tg_client.action(chat_id, "typing"):
+            resp = await generate_with_retry(
+                contents=contents,
+                config=types.GenerateContentConfig(system_instruction=system_prompt, temperature=0.1),
+            )
+        solution = _extract_reply_if_raw_json(resp.text or "") or "Could you please send a clearer photo of the SAT question?"
+    except Exception as e:
+        log.exception("Gemini solve error")
+        err = f"⚠️ Temporary high demand on the AI service. Please try again in a moment. ({type(e).__name__})"
+        await tg_client.send_message(chat_id, err, reply_to=reply_to_id, parse_mode=None)
+        return err, False
+
+    # 1) text goes out first, so the student never waits for the PDF
+    for i, chunk in enumerate(_chunk_text(solution)):
+        try:
+            await tg_client.send_message(chat_id, chunk, reply_to=reply_to_id if i == 0 else None, parse_mode=None)
+        except Exception:
+            log.exception("Sending solution text failed")
+
+    # 2) diagram + PDF
+    try:
+        async with tg_client.action(chat_id, "document"):
+            diagram = await make_diagram_png(parts, prompt_text, solution)
+            pdf_bytes = await asyncio.to_thread(
+                build_solution_pdf, solution, prompt_text, problem_image, diagram, pdf_title
+            )
+            if pdf_bytes:
+                f = io.BytesIO(pdf_bytes)
+                f.name = "SAT_Solution.pdf"
+                fa = _final_answer_line(solution)
+                caption = "📄 Step-by-step SAT solution (PDF)" + (f"\n✅ {fa}" if fa else "")
+                await tg_client.send_file(chat_id, f, caption=caption[:1000], force_document=True,
+                                          reply_to=reply_to_id, parse_mode=None)
+            else:
+                await tg_client.send_message(chat_id, "⚠️ I couldn't build the PDF this time, but the full solution is above.",
+                                             parse_mode=None)
+    except Exception:
+        log.exception("Sending solution PDF failed")
+        try:
+            await tg_client.send_message(chat_id, "⚠️ The PDF could not be sent this time, but the full solution is above.", parse_mode=None)
+        except Exception:
+            pass
+    return solution, True
+
+
+_ADD_RE = re.compile(
+    r"(/add\b|\badd\b|qo['‘’`ʼ]?sh|\bschedule|ertaga|tomorrow|bugun|\btoday\b|publish|\bpost\b|joyla|\bnavbat|\bqueue)",
+    re.IGNORECASE,
+)
+_GIVEN_ANSWER_RE = re.compile(r"\banswer\s*(?:is|=|:|-)?\s*[\(\[]?([A-Da-d]|-?\d[\d./]*)[\)\]]?\s*$", re.IGNORECASE)
+_SOLVE_RE = re.compile(
+    r"(give me (?:the )?answer|give answer|solve|answer|explain|solution|javob|yechim|yech|tushuntir|hal qil|ishlab ber|pdf)",
+    re.IGNORECASE,
+)
+_CODE_RE = re.compile(r"(code|kod|bot\.py|github|commit|fix|tuzat|o['‘’`ʼ]?zgartir|feature|funksiya)", re.IGNORECASE)
+
+
+def _looks_like_solve_request(text: str, has_media: bool) -> bool:
+    if not text:
+        return False
+    if _ADD_RE.search(text) or _GIVEN_ANSWER_RE.search(text.strip()):
+        return False
+    if _CODE_RE.search(text) and not re.search(r"(give me|answer|javob|solve)", text, re.IGNORECASE):
+        return False
+    return bool(_SOLVE_RE.search(text))
+
+
+# ================= ADMIN HANDLER =================
 async def handle_admin_message(event):
     admin_id = event.sender_id or 0
     text = (event.raw_text or "").strip()
     now_ts = time.time()
+    low = text.lower()
 
-    if event.photo:
-        fresh_bytes = await event.download_media(bytes)
-        if fresh_bytes:
-            _last_admin_photo[admin_id] = (fresh_bytes, now_ts)
+    media = await extract_media(event)
+    if media.error:
+        await event.reply(media.error)
+        return
+    if event.photo and media.image_bytes:
+        _last_admin_photo[admin_id] = (media.image_bytes, now_ts)
 
-    if text.lower() in ("/stats", "stats", "/users"):
+    if low in ("/stats", "stats", "/users"):
         await event.reply(generate_stats_report())
         return
-    if text.lower() in ("/queue", "queue"):
+    if low in ("/queue", "queue"):
         await event.reply(await fetch_main_bot_queue_status())
         return
-    if text.lower() == "/backup":
+    if low == "/backup":
         await send_db_backup(force=True)
         await event.reply("✅ Support database backup sent to Saved Messages.")
+        return
+    if low in ("/start", "/help"):
+        await event.reply(
+            "👋 **Admin mode**\n"
+            "• Send an SAT question (photo/PDF/text) + *\"give me answer\"* → solution text + diagram + PDF\n"
+            "• Send a PDF + *\"analyze\"* → full document analysis PDF\n"
+            "• *\"add this to tomorrow 20:00, 90 sec\"* → forwarded to the main bot\n"
+            "• `/stats`, `/queue`, `/backup`, or ask me to edit the bot code on GitHub."
+        )
         return
 
     if not ai_client:
         await event.reply("⚠️ GEMINI_API_KEY is not configured.")
         return
 
-    async with tg_client.action(event.chat_id, "typing"):
-        media_part = None
-        active_photo_bytes: bytes | None = None
-        is_pdf = False
+    # Use the attached media, or fall back to the last photo sent in the last 15 minutes
+    parts = list(media.parts)
+    active_photo_bytes: bytes | None = media.image_bytes
+    if not parts:
+        cached = _last_admin_photo.get(admin_id)
+        if cached and (now_ts - cached[1] <= 900):
+            active_photo_bytes = cached[0]
+            parts = [types.Part.from_bytes(data=active_photo_bytes, mime_type="image/jpeg")]
 
-        if event.document and event.document.mime_type == "application/pdf":
-            is_pdf = True
-            pdf_bytes = await event.download_media(bytes)
-            media_part = types.Part.from_bytes(data=pdf_bytes, mime_type="application/pdf")
-        elif event.photo:
-            active_photo_bytes = _last_admin_photo[admin_id][0]
-            media_part = types.Part.from_bytes(data=active_photo_bytes, mime_type="image/jpeg")
-        else:
-            cached = _last_admin_photo.get(admin_id)
-            if cached and (now_ts - cached[1] <= 900):
-                active_photo_bytes = cached[0]
-                media_part = types.Part.from_bytes(data=active_photo_bytes, mime_type="image/jpeg")
+    async def do_solve():
+        prompt = text or "Solve this SAT question step-by-step and give the exact final answer."
+        await solve_and_deliver(event.chat_id, event.id, parts, prompt, active_photo_bytes)
 
-        # Fast-path if admin explicitly asks for answer/solution on an image/problem
-        low_text = text.lower()
-        if any(k in low_text for k in ("give me answer", "give answer", "solve this", "yechimini", "javobini")):
-            solve_contents = []
-            if media_part:
-                solve_contents.append(media_part)
-            solve_contents.append(text or "Solve this SAT question step-by-step and give the exact final answer.")
-            s_resp = await generate_with_retry(
-                contents=solve_contents,
-                config=types.GenerateContentConfig(
-                    system_instruction=STUDENT_SYSTEM_PROMPT,
-                    temperature=0.1,
-                ),
-            )
-            await _send_solution_with_pdf(event.chat_id, event.id, s_resp.text or "", text)
-            return
+    # Fast path: explicit "answer / solve / javob / yechim" request (no AI routing needed -> instant & reliable)
+    if _looks_like_solve_request(text, bool(parts)):
+        await do_solve()
+        return
 
-        repo_files = await github_list_files()
+    repo_files = await github_list_files()
+    router_contents = list(parts)
+    router_contents.append(
+        f"Available files in GitHub repo: {', '.join(repo_files)}\n"
+        f"Admin message: {text or ('Process this PDF instruction.' if media.is_pdf else 'Hello')}"
+    )
 
-        router_contents = []
-        if media_part:
-            router_contents.append(media_part)
-        router_contents.append(
-            f"Available files in GitHub repo: {', '.join(repo_files)}\n"
-            f"Admin message: {text or ('Process this PDF instruction.' if is_pdf else 'Hello')}"
-        )
-
-        try:
+    try:
+        async with tg_client.action(event.chat_id, "typing"):
             r_resp = await generate_with_retry(
                 contents=router_contents,
                 config=types.GenerateContentConfig(
@@ -603,212 +1269,237 @@ async def handle_admin_message(event):
                     temperature=0.1,
                 ),
             )
-            route = parse_json_safely(r_resp.text)
-            if not route:
-                fallback_msg = _extract_reply_if_raw_json(r_resp.text or "") or "Ready! Please clarify your command."
-                await event.reply(fallback_msg)
-                return
-        except Exception as e:
-            log.exception("Admin router error")
-            await event.reply(f"❌ Temporary high demand on Gemini API. Please retry in a few seconds. ({type(e).__name__})")
+        route = parse_json_safely(r_resp.text)
+        if not route:
+            fallback_msg = _extract_reply_if_raw_json(r_resp.text or "") or "Ready! Please clarify your command."
+            await event.reply(fallback_msg, parse_mode=None)
+            return
+    except Exception as e:
+        log.exception("Admin router error")
+        await event.reply(f"❌ Temporary high demand on Gemini API. Please retry in a few seconds. ({type(e).__name__})")
+        return
+
+    intent = route.get("intent", "chat")
+
+    if intent == "show_stats":
+        await event.reply(generate_stats_report())
+        return
+
+    if intent == "check_posted_questions":
+        await event.reply(await fetch_main_bot_queue_status())
+        return
+
+    if intent == "solve_for_admin":
+        await do_solve()
+        return
+
+    if intent == "analyze_document":
+        if not parts:
+            await event.reply("⚠️ Please attach the PDF or image you want me to analyse.")
+            return
+        prompt = text or "Analyse this document."
+        await solve_and_deliver(event.chat_id, event.id, parts, prompt, active_photo_bytes,
+                                system_prompt=DOC_ANALYSIS_PROMPT, pdf_title="Document Analysis Report")
+        return
+
+    if intent == "add_sat_question":
+        if not MAIN_BOT_USERNAME:
+            await event.reply("⚠️ `MAIN_BOT_USERNAME` is not set in Render environment variables.")
+            return
+        qd = route.get("question_data") or {}
+        qdate = (qd.get("qdate") or "").strip() or _parse_target_date(text)
+        pub_time = (qd.get("publish_time") or "").strip() or _parse_publish_clock(text)
+        ans = str(qd.get("answer", "")).strip()
+        try:
+            tlim = int(qd.get("time_limit") or _parse_time_limit_seconds(text, 180))
+        except (TypeError, ValueError):
+            tlim = _parse_time_limit_seconds(text, 180)
+        qbody = str(qd.get("question_text", "")).strip()
+
+        if not ans:
+            await event.reply("⚠️ Could not determine the correct answer for this question. Please specify the answer (e.g., `Answer: B`).")
             return
 
-        intent = route.get("intent", "chat")
+        cmd = f"/add {qdate} | {ans} | {tlim}"
+        extra_note = f"\n• **Scheduled Time:** `{pub_time}`" if pub_time else ""
 
-        if intent == "show_stats":
-            await event.reply(generate_stats_report())
+        if active_photo_bytes:
+            photo_file = io.BytesIO(active_photo_bytes)
+            photo_file.name = "sat_question.jpg"
+            await tg_client.send_file(MAIN_BOT_USERNAME, photo_file, caption=cmd)
+        else:
+            await tg_client.send_message(MAIN_BOT_USERNAME, f"{cmd}\n{qbody}".strip())
+
+        await event.reply(
+            f"✅ **Question Forwarded to Main Bot ({MAIN_BOT_USERNAME})!**\n\n"
+            f"• **Command:** `{cmd}`"
+            f"{extra_note}\n"
+            f"• **Tip:** Say *\"publish this question now\"* if you want to open it immediately."
+        )
+        if SEND_PDF_ON_ADD and (parts or qbody):
+            prompt = qbody or "Solve this SAT question step-by-step and give the exact final answer."
+            await solve_and_deliver(event.chat_id, None, parts, prompt, active_photo_bytes,
+                                    pdf_title="Answer Verification (Admin Copy)")
+        return
+
+    if intent == "publish_question":
+        if not MAIN_BOT_USERNAME:
+            await event.reply("⚠️ `MAIN_BOT_USERNAME` is not set in Render environment variables.")
+            return
+        try:
+            queue_text = await ask_main_bot("/queue")
+        except Exception:
+            queue_text = ""
+        for line in (queue_text or "").splitlines():
+            line = line.strip()
+            if line.startswith("#") and "·" in line:
+                qid = line[1:].split("·", 1)[0].strip()
+                if qid.isdigit():
+                    await tg_client.send_message(MAIN_BOT_USERNAME, f"/post_now {qid}")
+                    await event.reply(f"🚀 Sent `/post_now {qid}` to {MAIN_BOT_USERNAME}!")
+                    return
+        await event.reply(f"⚠️ Checked {MAIN_BOT_USERNAME} queue, please send `/post_now ID` directly if needed.")
+        return
+
+    if intent == "edit_github_code":
+        if not GITHUB_TOKEN:
+            await event.reply("⚠️ `GITHUB_TOKEN` is missing in Render environment variables. Cannot push code changes.")
             return
 
-        if intent == "check_posted_questions":
-            await event.reply(await fetch_main_bot_queue_status())
-            return
+        target_file = route.get("target_file", "bot.py")
+        status_msg = await event.reply(f"⚙️ Reading `{target_file}` from GitHub (`{GITHUB_REPO}`) and generating code updates...")
 
-        if intent == "solve_for_admin":
-            solve_contents = []
-            if media_part:
-                solve_contents.append(media_part)
-            solve_contents.append(text or "Solve this SAT question step-by-step and give the exact final answer.")
-            s_resp = await generate_with_retry(
-                contents=solve_contents,
+        try:
+            current_code, file_sha = await github_get_file(target_file)
+
+            editor_contents = list(parts)
+            editor_contents.append(
+                f"Target file: `{target_file}`\n"
+                f"Admin instruction: {text or 'Update the bot according to the attached document.'}\n\n"
+                f"--- CURRENT CODE OF {target_file} ---\n{current_code}"
+            )
+
+            e_resp = await generate_with_retry(
+                contents=editor_contents,
                 config=types.GenerateContentConfig(
-                    system_instruction=STUDENT_SYSTEM_PROMPT,
+                    system_instruction=CODE_EDITOR_PROMPT,
+                    response_mime_type="application/json",
                     temperature=0.1,
                 ),
+                timeout=240,
             )
-            await _send_solution_with_pdf(event.chat_id, event.id, s_resp.text or "", text)
-            return
-
-        if intent == "add_sat_question":
-            if not MAIN_BOT_USERNAME:
-                await event.reply("⚠️ `MAIN_BOT_USERNAME` is not set in Render environment variables.")
-                return
-            qd = route.get("question_data") or {}
-            qdate = (qd.get("qdate") or "").strip() or _parse_target_date(text)
-            pub_time = (qd.get("publish_time") or "").strip() or _parse_publish_clock(text)
-            ans = str(qd.get("answer", "")).strip()
-            tlim = int(qd.get("time_limit") or _parse_time_limit_seconds(text, 180))
-            qbody = str(qd.get("question_text", "")).strip()
-
-            if not ans:
-                await event.reply("⚠️ Could not determine the correct answer for this question. Please specify the answer (e.g., `Answer: B`).")
+            edit_result = parse_json_safely(e_resp.text)
+            if not edit_result:
+                await status_msg.edit("❌ AI returned malformed JSON while editing code. Please retry.")
                 return
 
-            cmd = f"/add {qdate} | {ans} | {tlim}"
-            extra_note = f"\n• **Scheduled Time:** `{pub_time}`" if pub_time else ""
+            updated_code = (edit_result.get("updated_code") or "").strip()
+            commit_msg = edit_result.get("commit_message") or f"AI update to {target_file}"
+            summary = edit_result.get("summary_of_changes") or "Code updated successfully."
 
-            if active_photo_bytes:
-                photo_file = io.BytesIO(active_photo_bytes)
-                photo_file.name = "sat_question.jpg"
-                await tg_client.send_file(MAIN_BOT_USERNAME, photo_file, caption=cmd)
-            else:
-                await tg_client.send_message(MAIN_BOT_USERNAME, f"{cmd}\n{qbody}".strip())
-
-            await event.reply(
-                f"✅ **Question Forwarded to Main Bot ({MAIN_BOT_USERNAME})!**\n\n"
-                f"• **Command:** `{cmd}`"
-                f"{extra_note}\n"
-                f"• **Tip:** Say *\"publish this question now\"* if you want to open it immediately."
-            )
-            return
-
-        if intent == "publish_question":
-            if not MAIN_BOT_USERNAME:
-                await event.reply("⚠️ `MAIN_BOT_USERNAME` is not set in Render environment variables.")
+            if not updated_code or len(updated_code) < 50:
+                await status_msg.edit("❌ AI generated an invalid/empty file. Aborted commit for safety.")
                 return
-            await tg_client.send_message(MAIN_BOT_USERNAME, "/queue")
-            await asyncio.sleep(1.5)
-            async for msg in tg_client.iter_messages(MAIN_BOT_USERNAME, limit=5):
-                if msg.out is False and msg.raw_text:
-                    for line in msg.raw_text.splitlines():
-                        line = line.strip()
-                        if line.startswith("#") and "·" in line:
-                            qid = line[1:].split("·", 1)[0].strip()
-                            if qid.isdigit():
-                                await tg_client.send_message(MAIN_BOT_USERNAME, f"/post_now {qid}")
-                                await event.reply(f"🚀 Sent `/post_now {qid}` to {MAIN_BOT_USERNAME}!")
-                                return
-            await event.reply(f"⚠️ Checked {MAIN_BOT_USERNAME} queue, please send `/post_now ID` directly if needed.")
-            return
-
-        if intent == "edit_github_code":
-            if not GITHUB_TOKEN:
-                await event.reply("⚠️ `GITHUB_TOKEN` is missing in Render environment variables. Cannot push code changes.")
+            if len(updated_code) < 0.5 * len(current_code):
+                await status_msg.edit("❌ The AI output looks truncated (less than half the original size). Aborted commit for safety.")
                 return
-
-            target_file = route.get("target_file", "bot.py")
-            status_msg = await event.reply(f"⚙️ Reading `{target_file}` from GitHub (`{GITHUB_REPO}`) and generating code updates...")
-
-            try:
-                current_code, file_sha = await github_get_file(target_file)
-
-                editor_contents = []
-                if media_part:
-                    editor_contents.append(media_part)
-                editor_contents.append(
-                    f"Target file: `{target_file}`\n"
-                    f"Admin instruction: {text or 'Update the bot according to the attached document.'}\n\n"
-                    f"--- CURRENT CODE OF {target_file} ---\n{current_code}"
-                )
-
-                e_resp = await generate_with_retry(
-                    contents=editor_contents,
-                    config=types.GenerateContentConfig(
-                        system_instruction=CODE_EDITOR_PROMPT,
-                        response_mime_type="application/json",
-                        temperature=0.1,
-                    ),
-                )
-                edit_result = parse_json_safely(e_resp.text)
-                if not edit_result:
-                    await status_msg.edit("❌ AI returned malformed JSON while editing code. Please retry.")
+            if target_file.endswith(".py"):
+                try:
+                    compile(updated_code, target_file, "exec")
+                except SyntaxError as se:
+                    await status_msg.edit(f"❌ The generated code has a syntax error (line {se.lineno}): `{se.msg}`. Nothing was committed.")
                     return
 
-                updated_code = edit_result.get("updated_code", "").strip()
-                commit_msg = edit_result.get("commit_message", f"AI update to {target_file}")
-                summary = edit_result.get("summary_of_changes", "Code updated successfully.")
+            commit_url = await github_update_file(target_file, updated_code + "\n", file_sha, commit_msg)
+            await status_msg.edit(
+                f"✅ **GitHub Repository Updated Successfully!**\n\n"
+                f"📄 **File:** `{target_file}`\n"
+                f"📝 **Commit:** `{commit_msg}`\n"
+                f"🔗 **Link:** {commit_url}\n\n"
+                f"🛠 **Changes Made:**\n{summary}\n\n"
+                f"🚀 *Render will automatically redeploy the main bot with these changes in ~1–2 minutes.*"
+            )
+        except Exception as e:
+            log.exception("GitHub AI edit error")
+            await status_msg.edit(f"❌ **Failed to update GitHub:**\n`{e}`")
+        return
 
-                if not updated_code or len(updated_code) < 50:
-                    await status_msg.edit("❌ AI generated an invalid/empty file. Aborted commit for safety.")
-                    return
-
-                commit_url = await github_update_file(target_file, updated_code, file_sha, commit_msg)
-                await status_msg.edit(
-                    f"✅ **GitHub Repository Updated Successfully!**\n\n"
-                    f"📄 **File:** `{target_file}`\n"
-                    f"📝 **Commit:** `{commit_msg}`\n"
-                    f"🔗 **Link:** {commit_url}\n\n"
-                    f"🛠 **Changes Made:**\n{summary}\n\n"
-                    f"🚀 *Render will automatically redeploy the main bot with these changes in ~1–2 minutes.*"
-                )
-            except Exception as e:
-                log.exception("GitHub AI edit error")
-                await status_msg.edit(f"❌ **Failed to update GitHub:**\n`{e}`")
-            return
-
-        clean_reply = _extract_reply_if_raw_json(route.get("reply", "")) or "Ready! Send me an SAT question, a PDF guide, or ask for statistics."
-        await event.reply(clean_reply)
+    clean_reply = _extract_reply_if_raw_json(route.get("reply", "")) or "Ready! Send me an SAT question, a PDF, or ask for statistics."
+    await event.reply(clean_reply, parse_mode=None)
 
 
+# ================= STUDENT HANDLER =================
 async def handle_student_message(event, sender):
     uid = sender.id
     full_name = f"{sender.first_name or ''} {sender.last_name or ''}".strip() or "Unknown"
     username = sender.username or ""
     now_ts = time.time()
-    has_photo = bool(event.photo)
+    raw_text = (event.raw_text or "").strip()
 
-    conn.execute("""
-        INSERT INTO students(user_id, full_name, username, msg_count, photo_count, first_seen, last_seen)
-        VALUES(?, ?, ?, 1, ?, ?, ?)
-        ON CONFLICT(user_id) DO UPDATE SET
-            full_name=excluded.full_name,
-            username=excluded.username,
-            msg_count=students.msg_count + 1,
-            photo_count=students.photo_count + excluded.photo_count,
-            last_seen=excluded.last_seen
-    """, (uid, full_name, username, 1 if has_photo else 0, now_ts, now_ts))
-
-    if not ai_client:
-        await event.reply("⚠️ AI Support is temporarily offline (GEMINI_API_KEY missing).")
+    if raw_text.lower() in ("/start", "/help"):
+        await event.reply(
+            "👋 Welcome to SAT 800 League Support!\n\n"
+            "Send me any SAT question as a photo, a PDF, or plain text, and I will reply with:\n"
+            "1️⃣ a step-by-step solution,\n2️⃣ a diagram when it helps,\n3️⃣ a clean PDF you can save.\n\n"
+            "Tip: a clear, well-lit photo gives the best result.",
+            parse_mode=None,
+        )
         return
 
-    async with tg_client.action(event.chat_id, "typing"):
-        contents = []
+    lock = _user_locks[uid]
+    if lock.locked():
+        await event.reply("⏳ I'm still working on your previous question — I'll be with you in a moment.", parse_mode=None)
+        return
+
+    async with lock:
+        media = await extract_media(event)
+        if media.error:
+            await event.reply(media.error, parse_mode=None)
+            return
+        if not media.present and not raw_text:
+            await event.reply("📎 Please send an SAT question as text, a photo, or a PDF.", parse_mode=None)
+            return
+
+        conn.execute("""
+            INSERT INTO students(user_id, full_name, username, msg_count, photo_count, first_seen, last_seen)
+            VALUES(?, ?, ?, 1, ?, ?, ?)
+            ON CONFLICT(user_id) DO UPDATE SET
+                full_name=excluded.full_name,
+                username=excluded.username,
+                msg_count=students.msg_count + 1,
+                photo_count=students.photo_count + excluded.photo_count,
+                last_seen=excluded.last_seen
+        """, (uid, full_name, username, 1 if media.present else 0, now_ts, now_ts))
+
+        if not ai_client:
+            await event.reply("⚠️ AI Support is temporarily offline (GEMINI_API_KEY missing).")
+            return
+
+        history = []
         past = conn.execute(
             "SELECT role, content FROM chat_history WHERE user_id=? ORDER BY id DESC LIMIT 4", (uid,)
         ).fetchall()
-        for row in reversed(past):
-            contents.append(types.Content(role=row["role"], parts=[types.Part.from_text(text=row["content"])]))
+        rows = [r for r in reversed(past) if (r["content"] or "").strip()]
+        while rows and rows[0]["role"] != "user":  # Gemini wants the conversation to start with a user turn
+            rows.pop(0)
+        for row in rows:
+            history.append(types.Content(role=row["role"], parts=[types.Part.from_text(text=row["content"][:3000])]))
 
-        user_parts = []
-        user_log_text = event.raw_text or ""
-        if has_photo:
-            img_bytes = await event.download_media(bytes)
-            user_parts.append(types.Part.from_bytes(data=img_bytes, mime_type="image/jpeg"))
-            if not user_log_text:
-                user_log_text = "[Sent an SAT question image]"
+        if raw_text:
+            prompt_text = raw_text
+            user_log_text = raw_text
+        else:
+            prompt_text = "Solve this SAT question step-by-step and state the exact final answer clearly."
+            user_log_text = "[Sent a PDF with SAT questions]" if media.is_pdf else "[Sent an SAT question image]"
+        if media.present and raw_text:
+            user_log_text = f"{raw_text} {'[PDF attached]' if media.is_pdf else '[image attached]'}"
 
-        prompt_text = event.raw_text.strip() if event.raw_text else "Solve this SAT question step-by-step and state the exact final answer clearly."
-        user_parts.append(types.Part.from_text(text=prompt_text))
-        contents.append(types.Content(role="user", parts=user_parts))
-
-        try:
-            response = await generate_with_retry(
-                contents=contents,
-                config=types.GenerateContentConfig(
-                    system_instruction=STUDENT_SYSTEM_PROMPT,
-                    temperature=0.1,
-                ),
-            )
-            raw_reply = response.text or "Could you please send a clearer photo of the SAT question?"
-            reply_text = _extract_reply_if_raw_json(raw_reply)
-        except Exception as e:
-            log.exception("Gemini student error")
-            reply_text = f"⚠️ Temporary high demand on the AI service. Please try again in a moment. ({type(e).__name__})"
-
-        conn.execute("INSERT INTO chat_history(user_id, role, content, ts) VALUES(?, 'user', ?, ?)", (uid, user_log_text, now_ts))
-        conn.execute("INSERT INTO chat_history(user_id, role, content, ts) VALUES(?, 'model', ?, ?)", (uid, reply_text, time.time()))
-
-        await _send_solution_with_pdf(event.chat_id, event.id, reply_text, prompt_text)
+        reply_text, ok = await solve_and_deliver(
+            event.chat_id, event.id, media.parts, prompt_text, media.image_bytes, history=history
+        )
+        if ok:
+            conn.execute("INSERT INTO chat_history(user_id, role, content, ts) VALUES(?, 'user', ?, ?)", (uid, user_log_text, now_ts))
+            conn.execute("INSERT INTO chat_history(user_id, role, content, ts) VALUES(?, 'model', ?, ?)", (uid, reply_text[:6000], time.time()))
 
 
 # ================= TELEGRAM EVENT ROUTER (MARKS AS READ -> 2 TICKS) =================
@@ -834,7 +1525,7 @@ async def on_private_message(event):
     except Exception:
         log.exception("Unhandled exception in on_private_message")
         try:
-            await event.reply("⚠️ Temporary error processing your message. Please try again.")
+            await event.reply("⚠️ Temporary error processing your message. Please try again.", parse_mode=None)
         except Exception:
             pass
 
@@ -851,9 +1542,11 @@ async def send_db_backup(force: bool = False):
 
     tmp_path = os.path.join(tempfile.gettempdir(), "support_data_backup.db")
     dst = sqlite3.connect(tmp_path)
-    with dst:
-        conn.backup(dst)
-    dst.close()
+    try:
+        with dst:
+            conn.backup(dst)
+    finally:
+        dst.close()
 
     try:
         await tg_client.send_file(
@@ -878,10 +1571,18 @@ async def background_tasks():
             log.exception("Background task error")
 
 
+async def _index(_request):
+    return web.Response(text="SAT AI Support & GitHub Agent is running")
+
+
+async def _health(_request):
+    return web.Response(text="ok")
+
+
 async def start_web_server():
     app = web.Application()
-    app.router.add_get("/", lambda _: web.Response(text="SAT AI Support & GitHub Agent is running"))
-    app.router.add_get("/health", lambda _: web.Response(text="ok"))
+    app.router.add_get("/", _index)
+    app.router.add_get("/health", _health)
     runner = web.AppRunner(app)
     await runner.setup()
     await web.TCPSite(runner, "0.0.0.0", int(os.getenv("PORT", "10000"))).start()
@@ -890,12 +1591,19 @@ async def start_web_server():
 async def main():
     if not API_ID or not API_HASH or not SESSION_STRING:
         raise SystemExit("API_ID, API_HASH, and SESSION_STRING must be set!")
+    if not ADMIN_IDS:
+        log.warning("ADMIN_IDS is empty: everyone will be treated as a student.")
+    if not _find_unicode_fonts():
+        log.warning("No Unicode font found: PDFs will fall back to ASCII-only text.")
     await start_web_server()
     await tg_client.start()
     me = await tg_client.get_me()
     log.info("Logged in as Support Account: %s (ID: %s, @%s)", me.first_name, me.id, me.username)
-    asyncio.create_task(background_tasks())
-    await tg_client.run_until_disconnected()
+    backup_task = asyncio.create_task(background_tasks())  # keep a reference so it is not garbage-collected
+    try:
+        await tg_client.run_until_disconnected()
+    finally:
+        backup_task.cancel()
 
 
 if __name__ == "__main__":
