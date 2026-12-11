@@ -407,7 +407,7 @@ def _safe_eval_function(expr: str, xs):
     expr = (expr or "").strip()
     expr = expr.split("=")[-1] if "=" in expr else expr
     expr = expr.replace("^", "**").replace("−", "-").replace("×", "*").replace("π", "pi")
-    expr = re.sub(r"(?<=\d)\s*(?=[xa-z(])", "*", expr)
+    expr = re.sub(r"(?<=\d)\s*(?![eE][+-]?\d)(?=[xa-z(])", "*", expr)
     expr = re.sub(r"(?<=\))\s*(?=[x\d(a-z])", "*", expr)
     expr = re.sub(r"(?<=\bx)\s*(?=[\d(])", "*", expr)
     if len(expr) > 120:
@@ -638,6 +638,319 @@ def render_diagram_png(spec: dict) -> bytes | None:
         return None
 
 
+# ----- Desmos-style picture: expression list (what to type) + graph (what you see) -----
+DESMOS_PROMPT = """You plan a Desmos graphing-calculator walkthrough for an SAT Math solution.
+You receive the SAT question and the written solution (which contains a 'Desmos Method' section). Output ONLY JSON describing exactly what the student types into Desmos, so it can be redrawn.
+
+{
+  "needed": true | false,
+  "title": "short caption",
+  "expressions": [
+    {"kind": "function", "text": "y=x^2-4x+3", "expr": "x**2-4*x+3"},
+    {"kind": "function", "text": "y=2x-1", "expr": "2*x-1"},
+    {"kind": "table", "x": [1,2,3,4], "y": [3,8,15,24], "regression": "linear" | "quadratic" | "exponential" | "none"},
+    {"kind": "point", "x": 2, "y": 5, "label": "optional"},
+    {"kind": "note", "text": "short remark"}
+  ],
+  "highlight": ["intersections", "x_intercepts", "y_intercept", "vertex"],
+  "xlim": [min, max], "ylim": [min, max]
+}
+
+Rules:
+- needed=false if Desmos is not really useful for this question.
+- "text" is EXACTLY what a student would type in Desmos (Desmos syntax: ^, sqrt(x), abs(x), a*sin(x)). "expr" is the same function in python syntax with variable x only (** for powers, sin cos tan sqrt log exp abs pi e).
+- For a data table + regression, give the real numbers from the question; the program computes the fitted coefficients and R^2 itself. NEVER write computed results (intersections, coefficients) yourself.
+- Pick "highlight" items that match what the solution reads off the screen (intersections for systems, x_intercepts for zeros/roots, vertex for max/min, y_intercept when asked).
+- Use realistic xlim/ylim that show the interesting features clearly. Max 6 expressions. Plain text only, no LaTeX, no $."""
+
+_DESMOS_COLORS = ["#c74440", "#2d70b3", "#388c46", "#6042a6", "#fa7e19", "#000000"]
+
+
+def _fmt_num(v: float) -> str:
+    if abs(v) < 1e-9:
+        return "0"
+    if abs(v) >= 1e5 or abs(v) < 1e-3:
+        return f"{v:.3g}"
+    return f"{v:.3f}".rstrip("0").rstrip(".")
+
+
+def _roots_of(fn, lo: float, hi: float, n: int = 3000) -> list[float]:
+    import numpy as np
+    xs = np.linspace(lo, hi, n)
+    ys = fn(xs)
+    out: list[float] = []
+    for i in range(n - 1):
+        y0, y1 = ys[i], ys[i + 1]
+        if not (math.isfinite(y0) and math.isfinite(y1)):
+            continue
+        if y0 == 0:
+            out.append(float(xs[i]))
+        elif y0 * y1 < 0 and abs(y0) < 1e4 and abs(y1) < 1e4:
+            a, b, fa = float(xs[i]), float(xs[i + 1]), y0
+            for _ in range(50):
+                m = (a + b) / 2
+                fm = float(fn(np.array([m]))[0])
+                if fa * fm <= 0:
+                    b = m
+                else:
+                    a, fa = m, fm
+            out.append((a + b) / 2)
+    dedup: list[float] = []
+    for r in out:
+        if not dedup or abs(r - dedup[-1]) > (hi - lo) * 1e-4:
+            dedup.append(r)
+    return dedup
+
+
+def render_desmos_png(spec: dict) -> bytes | None:
+    """Redraw a Desmos screen: numbered expression list on the left, graph with computed key points on the right."""
+    import numpy as np
+    import textwrap
+
+    if not isinstance(spec, dict) or not spec.get("needed"):
+        return None
+    try:
+        with _render_lock:
+            rows: list[tuple[str, str | None, bool]] = []   # (text, colour, starts_new_expression)
+            funcs: list[dict] = []
+            scatter: list[tuple[list[float], list[float], str]] = []
+            extra_points: list[tuple[float, float, str]] = []
+            ci = 0
+
+            def make_fn(expr):
+                return lambda xs, _e=expr: _safe_eval_function(_e, xs)
+
+            for e in (spec.get("expressions") or [])[:6]:
+                if not isinstance(e, dict):
+                    continue
+                kind = str(e.get("kind", "function")).lower()
+                color = _DESMOS_COLORS[ci % len(_DESMOS_COLORS)]
+                try:
+                    if kind == "function":
+                        expr = str(e.get("expr") or e.get("text") or "")
+                        fn = make_fn(expr)
+                        fn(np.array([0.0, 1.0]))  # validate early
+                        text = _diag_text(e.get("text") or ("y=" + expr)).replace("\\$", "$")
+                        funcs.append({"fn": fn, "color": color, "label": text})
+                        rows.append((text, color, True))
+                        ci += 1
+                    elif kind == "table":
+                        xs = [v for v in (_num(a) for a in (e.get("x") or [])[:30]) if v is not None]
+                        ys = [v for v in (_num(a) for a in (e.get("y") or [])[:30]) if v is not None]
+                        k = min(len(xs), len(ys))
+                        xs, ys = xs[:k], ys[:k]
+                        if k < 2:
+                            continue
+                        scatter.append((xs, ys, color))
+                        rows.append(("x₁ " + " ".join(_fmt_num(v) for v in xs[:8]), color, True))
+                        rows.append(("y₁ " + " ".join(_fmt_num(v) for v in ys[:8]), color, False))
+                        reg = str(e.get("regression", "none")).lower()
+                        X, Y = np.array(xs), np.array(ys)
+                        if reg in ("linear", "quadratic", "exponential") and k >= (3 if reg != "linear" else 2):
+                            if reg == "linear":
+                                m, b = np.polyfit(X, Y, 1)
+                                pred = m * X + b
+                                expr = f"({float(m):.12g})*x+({float(b):.12g})"
+                                rows.append(("y₁ ~ mx₁ + b", color, False))
+                                coefs = f"m = {_fmt_num(m)}, b = {_fmt_num(b)}"
+                            elif reg == "quadratic":
+                                a2, b2, c2 = np.polyfit(X, Y, 2)
+                                pred = a2 * X**2 + b2 * X + c2
+                                expr = f"({float(a2):.12g})*x**2+({float(b2):.12g})*x+({float(c2):.12g})"
+                                rows.append(("y₁ ~ ax₁² + bx₁ + c", color, False))
+                                coefs = f"a = {_fmt_num(round(a2, 6))}, b = {_fmt_num(round(b2, 6))}, c = {_fmt_num(round(c2, 6))}"
+                            else:
+                                if np.any(Y <= 0):
+                                    continue
+                                s1, i1 = np.polyfit(X, np.log(Y), 1)
+                                a_, b_ = math.exp(i1), math.exp(s1)
+                                pred = a_ * b_ ** X
+                                expr = f"({float(a_):.12g})*({float(b_):.12g})**x"
+                                rows.append(("y₁ ~ a·b^x₁", color, False))
+                                coefs = f"a = {_fmt_num(a_)}, b = {_fmt_num(b_)}"
+                            ss_res, ss_tot = float(np.sum((Y - pred) ** 2)), float(np.sum((Y - Y.mean()) ** 2))
+                            r2 = 1 - ss_res / ss_tot if ss_tot else 1.0
+                            rows.append((coefs, None, False))
+                            rows.append((f"R² = {_fmt_num(round(r2, 6))}", None, False))
+                            funcs.append({"fn": make_fn(expr), "color": color, "label": "regression"})
+                        ci += 1
+                    elif kind == "point":
+                        x, y = _num(e.get("x")), _num(e.get("y"))
+                        if x is not None and y is not None:
+                            lab = _diag_text(e.get("label")).replace("\\$", "$") or f"({_fmt_num(x)}, {_fmt_num(y)})"
+                            extra_points.append((x, y, lab))
+                            rows.append((f"({_fmt_num(x)}, {_fmt_num(y)})", color, True))
+                            ci += 1
+                    elif kind == "note":
+                        rows.append((_diag_text(e.get("text")).replace("\\$", "$"), None, True))
+                except Exception as ex:
+                    log.warning("Desmos expression skipped (%s): %s", e, ex)
+
+            if not funcs and not scatter and not extra_points:
+                return None
+
+            # ---------------- view window ----------------
+            xs_pool = [v for xs, _, _ in scatter for v in xs] + [p[0] for p in extra_points]
+            ys_pool = [v for _, ys, _ in scatter for v in ys] + [p[1] for p in extra_points]
+            xlim = [_num(v) for v in (spec.get("xlim") or [])[:2]]
+            ylim = [_num(v) for v in (spec.get("ylim") or [])[:2]]
+            if len(xlim) == 2 and None not in xlim and xlim[0] < xlim[1]:
+                x0, x1 = xlim
+            elif xs_pool:
+                lo, hi = min(xs_pool), max(xs_pool)
+                pad = (hi - lo or 2.0) * 0.35
+                x0, x1 = lo - pad, hi + pad
+            else:
+                x0, x1 = -10.0, 10.0
+            grid_x = np.linspace(x0, x1, 1600)
+            fvals = []
+            for f in funcs:
+                try:
+                    f["ys"] = f["fn"](grid_x).copy()
+                    f["ys"][np.abs(f["ys"]) > 1e5] = np.nan
+                    fvals.append(f["ys"][np.isfinite(f["ys"])])
+                except Exception:
+                    f["ys"] = None
+            if len(ylim) == 2 and None not in ylim and ylim[0] < ylim[1]:
+                y0, y1 = ylim
+            else:
+                pool = list(ys_pool)
+                for fv in fvals:
+                    if fv.size:
+                        pool += [float(np.percentile(fv, 3)), float(np.percentile(fv, 97))]
+                if not pool:
+                    pool = [-5.0, 5.0]
+                lo, hi = min(pool), max(pool)
+                pad = (hi - lo or 2.0) * 0.18
+                y0, y1 = lo - pad, hi + pad
+
+            # ---------------- key points computed by code (never by the AI) ----------------
+            marks: list[tuple[float, float, str]] = []
+            hl = [str(h).lower() for h in (spec.get("highlight") or [])]
+            usable = [f for f in funcs if f.get("ys") is not None]
+            if "intersections" in hl:
+                for i in range(len(usable)):
+                    for j in range(i + 1, len(usable)):
+                        fi, fj = usable[i]["fn"], usable[j]["fn"]
+                        for r in _roots_of(lambda xs, a=fi, b=fj: a(xs) - b(xs), x0, x1)[:6]:
+                            marks.append((r, float(fi(np.array([r]))[0]), "int"))
+            if "x_intercepts" in hl:
+                for f in usable:
+                    for r in _roots_of(f["fn"], x0, x1)[:4]:
+                        marks.append((r, 0.0, "x"))
+            if "y_intercept" in hl and x0 <= 0 <= x1:
+                for f in usable:
+                    v = float(f["fn"](np.array([0.0]))[0])
+                    if math.isfinite(v):
+                        marks.append((0.0, v, "y"))
+            if "vertex" in hl:
+                for f in usable:
+                    ys = f["ys"]
+                    if not np.any(np.isfinite(ys)):
+                        continue
+                    for idx in (int(np.nanargmin(ys)), int(np.nanargmax(ys))):
+                        if 20 < idx < len(grid_x) - 20 and (
+                                (ys[idx] < ys[idx - 15] and ys[idx] < ys[idx + 15]) or
+                                (ys[idx] > ys[idx - 15] and ys[idx] > ys[idx + 15])):
+                            fine = np.linspace(grid_x[idx - 1], grid_x[idx + 1], 4001)
+                            fy = f["fn"](fine)
+                            k = int(np.nanargmin(fy)) if ys[idx] < ys[idx - 15] else int(np.nanargmax(fy))
+                            marks.append((float(fine[k]), float(fy[k]), "v"))
+            seen, uniq = set(), []
+            for m in marks:
+                key = (round(m[0], 3), round(m[1], 3))
+                if key not in seen:
+                    seen.add(key)
+                    uniq.append(m)
+            marks = uniq[:10]
+
+            # ---------------- figure ----------------
+            fig = Figure(figsize=(9.6, 5.0), dpi=150)
+            gs = fig.add_gridspec(1, 2, width_ratios=[1.25, 2.0], wspace=0.05)
+            axl, ax = fig.add_subplot(gs[0]), fig.add_subplot(gs[1])
+
+            axl.set_xlim(0, 1)
+            axl.set_ylim(0, 1)
+            axl.set_xticks([])
+            axl.set_yticks([])
+            for sp in axl.spines.values():
+                sp.set_color("#CBD5E1")
+            axl.set_facecolor("#FAFAFA")
+            n_lines = sum(len(textwrap.wrap(t, 27)) or 1 for t, _, _ in rows)
+            lh = min(0.06, 0.93 / max(n_lines, 1))
+            y = 0.965
+            expr_no = 0
+            for text, color, new_expr in rows:
+                if new_expr:
+                    expr_no += 1
+                    axl.axhline(y + lh * 0.55, color="#E2E8F0", linewidth=0.8, xmin=0.0, xmax=1.0)
+                    axl.text(0.045, y - lh * 0.2, str(expr_no), fontsize=8, color="#64748B", ha="center", va="center")
+                if color:
+                    axl.scatter([0.115], [y - lh * 0.2], s=26, color=color, zorder=3)
+                for k, piece in enumerate(textwrap.wrap(text, 27) or [""]):
+                    axl.text(0.17, y - lh * 0.2, piece, fontsize=8.2, color="#0F172A" if color else "#475569",
+                             family="DejaVu Sans Mono", ha="left", va="center")
+                    y -= lh
+
+            ax.set_xlim(x0, x1)
+            ax.set_ylim(y0, y1)
+            ax.grid(True, color="#E5E7EB", linewidth=0.8)
+            ax.axhline(0, color="#111827", linewidth=1.1)
+            ax.axvline(0, color="#111827", linewidth=1.1)
+            ax.tick_params(labelsize=8, colors="#4B5563", length=2)
+            for sp in ax.spines.values():
+                sp.set_color("#CBD5E1")
+            for f in funcs:
+                if f.get("ys") is not None:
+                    ys = f["ys"].copy()
+                    ys[1:][np.abs(np.diff(ys)) > (y1 - y0) * 4] = np.nan
+                    ax.plot(grid_x, ys, color=f["color"], linewidth=2.6, zorder=3,
+                            linestyle="-" if f["label"] != "regression" else (0, (6, 2)))
+            for xs, ys, color in scatter:
+                ax.scatter(xs, ys, color=color, s=46, zorder=5, edgecolors="white", linewidths=0.8)
+            for x, yv, lab in extra_points:
+                ax.scatter([x], [yv], color="#6B7280", s=46, zorder=6, edgecolors="white", linewidths=0.8)
+                ax.annotate(lab, (x, yv), xytext=(8, 8), textcoords="offset points", fontsize=8.5, zorder=8,
+                            bbox=dict(boxstyle="round,pad=0.25", fc="white", ec="#9CA3AF", lw=0.8))
+            for k, (x, yv, kind) in enumerate(marks):
+                ax.scatter([x], [yv], color="#111827", s=52, zorder=7, edgecolors="white", linewidths=1)
+                dx, dy = (10, 10) if k % 2 == 0 else (10, -22)
+                ax.annotate(f"({_fmt_num(x)}, {_fmt_num(yv)})", (x, yv), xytext=(dx, dy), textcoords="offset points",
+                            fontsize=8.8, fontweight="bold", zorder=9,
+                            bbox=dict(boxstyle="round,pad=0.25", fc="white", ec="#111827", lw=0.9))
+            if spec.get("title"):
+                fig.suptitle(_diag_text(spec["title"]).replace("\\$", "$"), fontsize=11, fontweight="bold", y=0.985)
+            buf = io.BytesIO()
+            fig.savefig(buf, format="png", bbox_inches="tight", facecolor="white")
+            return buf.getvalue()
+    except Exception:
+        log.exception("Desmos picture rendering failed")
+        return None
+
+
+async def make_desmos_png(parts: list, problem_text: str, solution_text: str) -> bytes | None:
+    if not ai_client:
+        return None
+    try:
+        contents = list(parts)
+        contents.append(
+            f"SAT question text (may be empty if it is in the attachment): {problem_text or '(see attachment)'}\n\n"
+            f"SOLUTION:\n{solution_text[:6000]}"
+        )
+        resp = await generate_with_retry(
+            contents=contents,
+            config=types.GenerateContentConfig(system_instruction=DESMOS_PROMPT, response_mime_type="application/json", temperature=0.1),
+            retries=2, timeout=60,
+        )
+        spec = parse_json_safely(resp.text or "")
+        if not spec or not spec.get("needed"):
+            return None
+        return await asyncio.to_thread(render_desmos_png, spec)
+    except Exception:
+        log.exception("Desmos picture skipped")
+        return None
+
+
 async def make_diagram_png(parts: list, problem_text: str, solution_text: str) -> bytes | None:
     """Ask Gemini for a diagram spec (only if useful) and render it. Never raises."""
     if not ai_client:
@@ -687,6 +1000,7 @@ _SECTION_STYLES = {
     # key: (title, text colour, box fill or None)
     "problem overview": ("Problem Overview", (51, 65, 85), None),
     "solution steps": ("Solution Steps", (3, 105, 161), None),
+    "desmos method": ("Desmos Method", (13, 148, 136), None),
     "checking choices": ("Checking Choices", (109, 40, 217), None),
     "final answer": ("Final Answer", (21, 128, 61), (220, 252, 231)),
     "sat tip": ("SAT Tip", (180, 83, 9), (254, 243, 199)),
@@ -737,7 +1051,7 @@ def _prep_image(img_bytes: bytes, max_px: int = 1400) -> tuple[bytes, float] | N
 
 
 def _build_pdf(solution_text: str, problem_text: str, problem_image: bytes | None,
-               diagram_png: bytes | None, title: str, minimal: bool) -> bytes:
+               diagram_png: bytes | None, title: str, minimal: bool, desmos_png: bytes | None = None) -> bytes:
     fonts = None if minimal else _find_unicode_fonts()
     pdf = _SolutionPDF(orientation="P", unit="mm", format="A4")
     pdf.set_auto_page_break(auto=True, margin=16)
@@ -851,7 +1165,11 @@ def _build_pdf(solution_text: str, problem_text: str, problem_image: bytes | Non
         place_image(diagram_png, max_w=125, max_h=95, border=False)
 
     # ---- solution body ----
-    for key, lines in _split_sections(clean_math_text(solution_text)):
+    sections_all = _split_sections(clean_math_text(solution_text))
+    if desmos_png and not minimal and not any(k == "desmos method" for k, _ in sections_all):
+        heading("Desmos", (13, 148, 136))
+        place_image(desmos_png, max_w=180, max_h=110)
+    for key, lines in sections_all:
         title_txt, color, fill = _SECTION_STYLES.get(key, (None, (3, 105, 161), None)) if key else (None, (3, 105, 161), None)
         body = [l for l in lines]
         if title_txt:
@@ -882,18 +1200,24 @@ def _build_pdf(solution_text: str, problem_text: str, problem_image: bytes | Non
             else:
                 paragraph(line)
         pdf.ln(1)
+        if key == "desmos method" and desmos_png and not minimal:
+            pdf.set_font(pdf.base_font, "", 8.5)
+            pdf.set_text_color(100, 116, 139)
+            pdf.cell(content_w, 5, T("What your Desmos screen should look like:"), new_x="LMARGIN", new_y="NEXT")
+            place_image(desmos_png, max_w=180, max_h=110)
 
     out = pdf.output()
     return bytes(out)
 
 
 def build_solution_pdf(solution_text: str, problem_text: str = "", problem_image: bytes | None = None,
-                       diagram_png: bytes | None = None, title: str = "SAT Step-by-Step Solution") -> bytes | None:
+                       diagram_png: bytes | None = None, title: str = "SAT Step-by-Step Solution",
+                       desmos_png: bytes | None = None) -> bytes | None:
     """Never silently fail: try the rich layout first, then a minimal one."""
     for minimal in (False, True):
         try:
             with _render_lock:
-                return _build_pdf(solution_text, problem_text, problem_image, diagram_png, title, minimal)
+                return _build_pdf(solution_text, problem_text, problem_image, diagram_png, title, minimal, desmos_png)
         except Exception:
             log.exception("PDF build failed (minimal=%s)", minimal)
     return None
@@ -993,6 +1317,9 @@ STRICT RULES:
 Solution Steps:
 Step 1 ...
 Step 2 ...
+Desmos Method:
+1. Type: (the exact text to type into Desmos)
+   Read: (what to read from the screen, with the real numbers)
 Checking Choices:
 A) ...
 B) ...
@@ -1000,12 +1327,13 @@ Final Answer:
 (the letter and/or exact value on one clear line)
 SAT Tip:
 (one short, useful tip)
-7. Inside those sections, HOW you explain (which method comes first, shortcuts, notation, tone, phrases) follows the TEACHER STYLE GUIDE below when one is provided. Correctness always comes first."""
+7. "Desmos Method:" is OPTIONAL. Include it whenever Desmos is the fast way for this problem (graphs, systems, intersections, zeros/vertex, tables and regression, scatter plots) or when the TEACHER STYLE GUIDE says Desmos is his way for this problem type. Write it as numbered lines "Type: ..." (exact Desmos syntax: x^2, sqrt(x), abs(x), y1~mx1+b, y1~ax1^2+bx1+c) followed by "Read: ..." with the actual numbers shown on screen. Omit the section entirely when Desmos does not help.
+8. Inside those sections, HOW you explain (which method comes first, shortcuts, notation, tone, phrases) follows the TEACHER STYLE GUIDE below when one is provided. Correctness always comes first."""
 
 STYLE_APPENDIX = """
 
 TEACHER STYLE GUIDE
-You replicate the personal problem-solving style of the SAT Math teacher Mr. Yokubjon Isaqjonov, learned from his lessons. Solve and explain EXACTLY the way this guide describes: the same methods, order of ideas, shortcuts, notation, tone and typical phrases. You are an assistant following his method — never claim to be him.
+You replicate the personal problem-solving style of the SAT Math teacher Mr. Yokubjon Isaqjonov, learned from his lessons. Solve and explain EXACTLY the way this guide describes: the same methods, order of ideas, shortcuts, notation, tone and typical phrases. If the student's problem matches one of the PROBLEM-TYPE PLAYBOOKS, follow that playbook step by step, with his wording and his Desmos inputs. You are an assistant following his method — never claim to be him.
 {STYLE}"""
 
 STYLE_EXTRACT_PROMPT = """You are analysing material from an SAT Math teacher (a lesson video, or photos/PDF of his handwritten solutions).
@@ -1018,15 +1346,23 @@ Preferred Methods: his favourite approaches and shortcuts (e.g. Desmos, plugging
 Step Layout: how he writes the work (order of steps, notation, how he labels things, how much he writes, what he skips).
 Checking & Time Tips: how he verifies the answer, how he saves time, common traps and mistakes he warns about.
 Diagrams: when and how he draws or sketches (graphs, triangles, number lines, tables).
+Problem-Type Playbooks: for EACH distinct problem type / position shown in the material (usually 1-3 per video) write a block:
+  Type: its name (e.g. quadratic scatter plot, system of equations, circle equation, linear regression).
+  Recognize it by: the wording or features of the question that tell him which playbook applies.
+  His exact steps: numbered, in his order and with his wording.
+  Desmos inputs: the exact text he types and what he reads from the screen (write "not used" if he does not use Desmos).
+  Signature phrases: what he says at each step (short, original language).
+  Final check: how he confirms the answer.
 Worked Example: one complete problem from the material, solved step by step EXACTLY in his way and wording.
-Keep it under 700 words. If something is not visible/audible, say "not shown" instead of guessing."""
+Keep it under 1000 words. If something is not visible/audible, say "not shown" instead of guessing."""
 
 STYLE_MERGE_PROMPT = """You receive style notes extracted from several lessons/solutions of the same SAT Math teacher.
 Merge them into ONE consolidated TEACHER STYLE GUIDE that an AI tutor will follow when solving students' problems.
 Rules:
 - Keep what is consistent across sources; keep distinctive habits and phrases (original language, short).
-- Organise under these plain-text headings: Language & Tone, How He Starts, Preferred Methods (with WHEN to use each), Step Layout, Checking & Time Tips, Diagrams, and then 2 short Worked Examples (the clearest ones) written step by step in his way.
-- No markdown symbols, no LaTeX. Maximum 1000 words. Do not invent habits that are not in the notes."""
+- Organise under these plain-text headings: Language & Tone, How He Starts, Preferred Methods (with WHEN to use each), Step Layout, Checking & Time Tips, Diagrams, then PROBLEM-TYPE PLAYBOOKS, then 2 short Worked Examples (the clearest ones) written step by step in his way.
+- PROBLEM-TYPE PLAYBOOKS is the most important part: KEEP EVERY playbook from the notes (Type, Recognize it by, His exact steps, Desmos inputs, Signature phrases, Final check). Merge playbooks of the same type into one, keeping his most detailed version. When a student's problem matches a Type, the tutor must follow that playbook step by step.
+- No markdown symbols, no LaTeX. Maximum 2000 words. Do not invent habits that are not in the notes."""
 
 
 def get_setting(key: str, default: str = "") -> str:
@@ -1055,7 +1391,7 @@ def get_student_prompt() -> str:
     prompt = STUDENT_PROMPT_TEMPLATE.replace("{LANGUAGE_RULE}", LANGUAGE_RULES[get_reply_language()])
     style = get_style_guide()
     if style and get_setting("style_enabled", "1") == "1":
-        prompt += STYLE_APPENDIX.replace("{STYLE}", style[:12000])
+        prompt += STYLE_APPENDIX.replace("{STYLE}", style[:18000])
     return prompt
 
 
@@ -1364,7 +1700,8 @@ def _final_answer_line(solution: str) -> str:
 async def solve_and_deliver(chat_id: int, reply_to_id: int | None, parts: list, prompt_text: str,
                             problem_image: bytes | None, history: list | None = None,
                             system_prompt: str | None = None,
-                            pdf_title: str = "SAT Step-by-Step Solution") -> tuple[str, bool]:
+                            pdf_title: str = "SAT Step-by-Step Solution",
+                            with_visuals: bool = True) -> tuple[str, bool]:
     """Solve -> send text immediately -> build diagram + PDF -> send PDF. Returns (reply_text, ok)."""
     user_parts = list(parts)
     user_parts.append(types.Part.from_text(text=prompt_text))
@@ -1391,12 +1728,17 @@ async def solve_and_deliver(chat_id: int, reply_to_id: int | None, parts: list, 
         except Exception:
             log.exception("Sending solution text failed")
 
-    # 2) diagram + PDF
+    # 2) Desmos picture / diagram + PDF
     try:
         async with tg_client.action(chat_id, "document"):
-            diagram = await make_diagram_png(parts, prompt_text, solution)
+            diagram = desmos = None
+            if with_visuals:
+                if any(k == "desmos method" for k, _ in _split_sections(solution)):
+                    desmos = await make_desmos_png(parts, prompt_text, solution)
+                if desmos is None:
+                    diagram = await make_diagram_png(parts, prompt_text, solution)
             pdf_bytes = await asyncio.to_thread(
-                build_solution_pdf, solution, prompt_text, problem_image, diagram, pdf_title
+                build_solution_pdf, solution, prompt_text, problem_image, diagram, pdf_title, desmos
             )
             if pdf_bytes:
                 f = io.BytesIO(pdf_bytes)
@@ -1587,7 +1929,7 @@ async def handle_admin_message(event):
             return
         prompt = text or "Analyse this document."
         await solve_and_deliver(event.chat_id, event.id, parts, prompt, active_photo_bytes,
-                                system_prompt=DOC_ANALYSIS_PROMPT, pdf_title="Document Analysis Report")
+                                system_prompt=DOC_ANALYSIS_PROMPT, pdf_title="Document Analysis Report", with_visuals=False)
         return
 
     if intent == "add_sat_question":
