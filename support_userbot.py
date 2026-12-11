@@ -931,6 +931,9 @@ LANGUAGE_RULES = {
     "uz": ("ALWAYS respond in clear, simple UZBEK (Latin script), the way a friendly teacher explains aloud. "
            "Keep the exam's own terms, the answer choices (A, B, C, D) and math notation exactly as they appear in the question. "
            "The section headings below stay in English exactly as written."),
+    "ru": ("ALWAYS respond in clear, natural RUSSIAN, the way a friendly teacher explains aloud. "
+           "Keep the exam's own terms, the answer choices (A, B, C, D) and math notation exactly as they appear in the question. "
+           "The section headings below stay in English exactly as written."),
     "auto": ("Reply in the language the student writes in (Uzbek, Russian or English). If the student wrote no text, reply in Uzbek (Latin script). "
              "The section headings below stay in English exactly as written."),
 }
@@ -1120,7 +1123,7 @@ async def learn_style_flow(event, text: str, media) -> None:
         lines.append("\nTips: the video must be public/unlisted; very long videos (>1 hour) may fail — send shorter lessons.")
     if guide:
         lines.append("\n📝 Preview:\n" + guide[:1200] + ("…" if len(guide) > 1200 else ""))
-        lines.append("\nCommands: /style (full guide), /style_export, /style_off, /style_on, /style_reset, /lang uz|en|auto.\n"
+        lines.append("\nCommands: /style (full guide), /style_export, /style_off, /style_on, /style_reset, /lang uz|ru|en|auto.\n"
                      "To keep it after a Render redeploy, paste the guide into the TEACHER_STYLE environment variable.")
     await status.edit("\n".join(lines)[:4000], parse_mode=None)
 
@@ -1419,7 +1422,7 @@ async def handle_admin_message(event):
             "• Send a PDF + *\"analyze\"* → full document analysis PDF\n"
             "• *\"add this to tomorrow 20:00, 90 sec\"* → forwarded to the main bot\n"
             "• Send his YouTube video links → I learn the teacher's solving style (`/style`, `/style_off`, `/style_reset`)\n"
-            "• `/lang uz|en|auto` → reply language\n"
+            "• `/lang uz|ru|en|auto` → reply language\n"
             "• `/stats`, `/queue`, `/backup`, or ask me to edit the bot code on GitHub."
         )
         return
@@ -1427,12 +1430,13 @@ async def handle_admin_message(event):
     if low.startswith("/lang"):
         arg = low.replace("/lang", "", 1).strip()
         mapping = {"uz": "uz", "uzb": "uz", "uzbek": "uz", "o'zbek": "uz", "ozbek": "uz",
-                   "en": "en", "eng": "en", "english": "en", "auto": "auto"}
+                   "en": "en", "eng": "en", "english": "en",
+                   "ru": "ru", "rus": "ru", "russian": "ru", "ruscha": "ru", "русский": "ru", "auto": "auto"}
         if arg in mapping:
             set_setting("lang", mapping[arg])
             await event.reply(f"✅ Reply language set to `{mapping[arg]}`.")
         else:
-            await event.reply(f"Current reply language: `{get_reply_language()}`.\nUse `/lang uz`, `/lang en` or `/lang auto`.")
+            await event.reply(f"Current reply language: `{get_reply_language()}`.\nUse `/lang uz`, `/lang ru`, `/lang en` or `/lang auto`.")
         return
     if low in ("/style", "/style_export", "/style_reset", "/style_on", "/style_off"):
         guide = get_style_guide()
