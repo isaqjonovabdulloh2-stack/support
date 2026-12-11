@@ -79,6 +79,12 @@ ADD_INCLUDE_TIME = os.getenv("ADD_INCLUDE_TIME", "0").strip() in ("1", "true", "
 RESULTS_CHAT_IDS = {int(x.strip()) for x in os.getenv("RESULTS_CHAT_IDS", "").split(",") if x.strip().lstrip("-").isdigit()}
 
 MAX_UPLOAD_MB = 15  # Gemini inline limit is ~20 MB per request
+
+# The file the admin means by "the main file" when he says "edit the bot" without naming one
+GITHUB_MAIN_FILE = os.getenv("GITHUB_MAIN_FILE", "main.py").strip() or "main.py"
+# 1 = ALWAYS show the diff and wait for "ha / yes" before pushing code. Voice-ordered edits always wait (a mis-heard word must never reach production).
+CODE_EDIT_CONFIRM = os.getenv("CODE_EDIT_CONFIRM", "0").strip() in ("1", "true", "yes")
+VOICE_MAX_SECONDS = int(os.getenv("VOICE_MAX_SECONDS", "600") or 600)   # longest voice message we accept
 DB_PATH = os.getenv("DB_PATH", "support_data.db")
 
 # ================= DATABASE SETUP =================
@@ -1350,7 +1356,8 @@ async def github_get_file(file_path: str) -> tuple[str, str]:
             return base64.b64decode(data["content"]).decode("utf-8"), data["sha"]
 
 
-async def github_update_file(file_path: str, new_content: str, sha: str, commit_msg: str) -> str:
+async def github_commit_file(file_path: str, new_content: str, sha: str, commit_msg: str) -> dict:
+    """Commit a file. Returns {"url": commit page, "sha": new blob sha}."""
     clean_path = file_path.strip().lstrip("/")
     url = f"{GITHUB_API}{GITHUB_REPO}/contents/{clean_path}"
     payload = {
@@ -1365,11 +1372,15 @@ async def github_update_file(file_path: str, new_content: str, sha: str, commit_
                 err = await resp.text()
                 raise RuntimeError(f"GitHub PUT {clean_path} failed ({resp.status}): {err[:300]}")
             data = await resp.json()
-            return data["commit"]["html_url"]
+            return {"url": data["commit"]["html_url"], "sha": (data.get("content") or {}).get("sha", "")}
+
+
+async def github_update_file(file_path: str, new_content: str, sha: str, commit_msg: str) -> str:
+    return (await github_commit_file(file_path, new_content, sha, commit_msg))["url"]
 
 
 async def github_list_files() -> list[str]:
-    default_files = ["bot.py", "db.py", "config.py", "scoring.py", "card.py", "requirements.txt"]
+    default_files = [GITHUB_MAIN_FILE, "bot.py", "db.py", "config.py", "scoring.py", "card.py", "requirements.txt"]
     if not GITHUB_TOKEN:
         return default_files
     url = f"{GITHUB_API}{GITHUB_REPO}/git/trees/{GITHUB_BRANCH}?recursive=1"
@@ -1758,7 +1769,7 @@ Current UTC date: {today_str} (Tomorrow UTC: {tomorrow_str}).
 Determine what the Admin wants to do and output ONLY valid JSON:
 {{
   "intent": "generate_sat_question" | "edit_github_code" | "add_sat_question" | "publish_question" | "check_posted_questions" | "solve_for_admin" | "analyze_document" | "show_stats" | "chat",
-  "target_file": "bot.py",
+  "target_file": "{GITHUB_MAIN_FILE}",
   "reply": "Clear English message to the admin",
   "question_data": {{
     "qdate": "{today_str}, {tomorrow_str}, or next",
@@ -1778,23 +1789,90 @@ Guidelines:
 - Choose "show_stats" ONLY when the Admin specifically asks about support users/students/participants/analytics.
 - Choose "generate_sat_question" when the Admin asks you to CREATE / write / come up with a NEW SAT question (e.g. "misol tuzib ber", "menga sat uchun misol ber", "make me a hard geometry question") and attached no problem.
 - If the Admin refers to the question you just generated ("shu misolni", "this one", "bu yoqdi") and wants it added/scheduled, choose "add_sat_question" (the generated question is stored; its answer is given in the message).
-- Choose "edit_github_code" whenever the Admin asks to modify, fix, update, or add features/rules to the bot code or PDF spec.
+- Choose "edit_github_code" whenever the Admin asks to modify, fix, update, or add features/rules to the bot code or PDF spec. "target_file" must be one of the available repo files: use the file the Admin names (e.g. "main.py"); if he only says "the bot" / "asosiy fayl" use "{GITHUB_MAIN_FILE}".
+- The Admin message may be a VOICE TRANSCRIPT (spoken Uzbek/Russian/English, possibly with small recognition errors or filler words). Infer the intent from meaning, not from exact wording.
 - Choose "chat" for general questions or follow-ups."""
 
 
-CODE_EDITOR_PROMPT = """You are an expert Python developer modifying a file in the GitHub repository of a Telegram bot.
-You will be given:
-1. The current full source code of the target file.
-2. The Admin's instruction (and optionally an attached PDF or image specification).
+CODE_EDITOR_PROMPT = """You are a senior Python engineer making a precise change to ONE file in the GitHub repository of a Telegram bot that runs in production.
+You receive the current full source of the target file and the Admin's instruction (the instruction may be a voice transcript in Uzbek/Russian/English, possibly with small recognition errors; infer the intent, but never invent requirements). An attached PDF/image, if any, is a specification.
 
-Your task:
-- Apply the requested changes cleanly, safely, and completely without breaking existing functionality, database schemas, or Saved Messages backup logic.
-- Output ONLY a valid JSON object:
+DO NOT return the whole file. Return SEARCH/REPLACE edits only, as ONE valid JSON object:
 {
-  "commit_message": "Short clear git commit message in English",
-  "summary_of_changes": "Detailed English explanation of what was modified in the code",
-  "updated_code": "THE ENTIRE, COMPLETE, RUNNABLE PYTHON FILE CONTENT (do not truncate or use placeholders like '# ... rest of code')"
-}"""
+  "plan": "2-5 short sentences: what must change, which functions/handlers are affected, what could break",
+  "commit_message": "short imperative git message in English",
+  "summary_of_changes": "clear English explanation for the Admin of what changed and why (3-8 lines)",
+  "edits": [
+    {"find": "EXACT existing text copied character-for-character from the file (3-15 lines, enough context to be unique)", "replace": "the new text"}
+  ]
+}
+If the instruction is too ambiguous or the file does not contain what is needed to do it safely, return ONLY {"clarify": "one short question for the Admin"} instead.
+
+EDIT RULES (violations make the edit fail and be retried):
+1. "find" must occur EXACTLY ONCE in the file. Copy it exactly, with the same indentation and quotes. Include a distinctive neighbouring line to make it unique.
+2. To INSERT code: set "find" to an existing anchor (a few lines) and "replace" to that anchor plus the new code. To DELETE: "replace" is "" (or the anchor without the deleted lines).
+3. Edits are applied in order, each on the result of the previous one. Keep them small and non-overlapping.
+4. Keep Python indentation and syntax perfect. Every new name you use must be defined or imported (add the import with its own edit near the other imports).
+5. Do NOT remove, rename or break existing functions, handlers, database tables/columns, environment variables, backups or other features unless the Admin explicitly asked. Preserve existing behaviour that was not mentioned.
+6. Write production-grade code: handle None/empty values, wrap network/DB calls in try/except with logging, never block the event loop with slow synchronous work, no placeholders, no TODOs, no commented-out junk.
+7. Match the file's existing style, naming and language of user-facing messages.
+8. If a bug is described, find the ROOT CAUSE in the code and fix it, do not just hide the symptom.
+Output JSON only, no markdown fences."""
+
+
+# ================= VOICE MESSAGES (speech -> text -> same pipeline as typed text) =================
+TRANSCRIBE_PROMPT = """You are a precise speech-to-text engine for a Telegram bot used by SAT students and their teacher.
+The speaker uses Uzbek, Russian, English, or a mix of them (code-switching is normal).
+Rules:
+- Output ONLY the transcript of what was said, nothing else: no quotes, no labels, no comments, no translation.
+- Write Uzbek in Latin script, Russian in Cyrillic, English in English. Keep each word in the language it was spoken.
+- Spoken numbers -> digits. Spoken math -> symbols (e.g. "x kvadrat" -> x^2, "ikki x plyus uch" -> 2x + 3, "sin a" -> sin a). Answer choices are letters A, B, C, D.
+- Spoken file names and code identifiers are written the way a programmer types them: "main nuqta pey" / "main dot py" -> main.py, "bot underscore py" -> bot_py.
+- Remove filler sounds ("ee", "mmm") but keep every meaningful word. Do not add anything that was not said.
+- If there is no intelligible speech, output exactly: [EMPTY]"""
+
+
+def _gemini_audio_mime(mime: str) -> str:
+    mime = (mime or "").lower()
+    return {
+        "audio/mpeg": "audio/mp3", "audio/mpeg3": "audio/mp3", "audio/x-mpeg-3": "audio/mp3",
+        "audio/x-wav": "audio/wav", "audio/wave": "audio/wav", "audio/vnd.wave": "audio/wav",
+        "audio/opus": "audio/ogg", "audio/x-opus+ogg": "audio/ogg",
+        "audio/x-m4a": "audio/aac", "audio/m4a": "audio/aac", "audio/mp4": "audio/aac", "audio/mp4a-latm": "audio/aac",
+        "audio/x-aac": "audio/aac", "audio/x-flac": "audio/flac",
+    }.get(mime, mime or "audio/ogg")
+
+
+async def transcribe_audio(part) -> str:
+    resp = await generate_with_retry(
+        contents=[part, "Transcribe this audio exactly."],
+        config=types.GenerateContentConfig(system_instruction=TRANSCRIBE_PROMPT, temperature=0.0),
+        retries=3, timeout=120,
+    )
+    out = (resp.text or "").strip()
+    out = re.sub(r"^```[a-z]*\s*|\s*```$", "", out).strip().strip("“”\"").strip()
+    if not out or out.upper().startswith("[EMPTY]"):
+        return ""
+    return out
+
+
+async def voice_to_text(event, media) -> str | None:
+    """Transcribe the voice message of this event and show what was heard.
+    Returns the transcript, or None when the problem was already reported to the sender."""
+    try:
+        async with tg_client.action(event.chat_id, "typing"):
+            tr = await transcribe_audio(media.audio_part)
+    except Exception as e:
+        log.exception("Voice transcription failed")
+        await event.reply(f"⚠️ I couldn't process that voice message right now. Please try again or type it. ({type(e).__name__})", parse_mode=None)
+        return None
+    if not tr:
+        await event.reply("🎙 I couldn't hear any speech in that voice message. Please try again a little closer to the microphone.", parse_mode=None)
+        return None
+    log.info("Voice transcript (%ss): %s", media.audio_seconds, tr[:200])
+    shown = tr if len(tr) <= 1500 else tr[:1500] + "…"
+    await event.reply(f"🎙 “{shown}”", parse_mode=None)
+    return tr
 
 
 # ================= MEDIA EXTRACTION =================
@@ -1804,6 +1882,8 @@ class Media:
         self.image_bytes: bytes | None = None   # first image (for PDF embedding / forwarding)
         self.is_pdf = False
         self.error: str = ""
+        self.audio_part = None         # Gemini part with a voice message / audio file (transcribed to text first)
+        self.audio_seconds = 0
 
     @property
     def present(self) -> bool:
@@ -1828,6 +1908,24 @@ async def extract_media(event) -> Media:
             size = getattr(doc, "size", 0) or 0
             is_sticker = bool(getattr(event, "sticker", None))
             if is_sticker:
+                return m
+            is_audio = mime.startswith("audio/") or bool(getattr(event.message, "video_note", None) and mime.startswith("video/"))
+            if is_audio:
+                dur = 0
+                for a in (getattr(doc, "attributes", None) or []):
+                    d = getattr(a, "duration", None)
+                    if d:
+                        dur = int(d)
+                if dur and dur > VOICE_MAX_SECONDS:
+                    m.error = f"⚠️ That voice message is too long (max {VOICE_MAX_SECONDS // 60} min). Please send a shorter one."
+                    return m
+                if size > MAX_UPLOAD_MB * 1024 * 1024:
+                    m.error = f"⚠️ That audio file is larger than {MAX_UPLOAD_MB} MB."
+                    return m
+                data = await event.download_media(bytes)
+                if data:
+                    m.audio_part = types.Part.from_bytes(data=data, mime_type=_gemini_audio_mime(mime))
+                    m.audio_seconds = dur
                 return m
             if mime == "application/pdf" or mime.startswith("image/"):
                 if size > MAX_UPLOAD_MB * 1024 * 1024:
@@ -2550,6 +2648,310 @@ async def on_results_message(event):
 
 
 # ================= ADMIN HANDLER =================
+# ================= SAFE AI CODE EDITOR (search/replace edits -> validation -> confirm -> undo) =================
+_EDITABLE_EXT = (".py", ".txt", ".md", ".json", ".toml", ".yml", ".yaml", ".html", ".css", ".js", ".cfg", ".ini")
+_pending_edits: dict[int, dict] = {}     # admin_id -> edit waiting for "ha / yes"
+_last_commit: dict[int, dict] = {}       # admin_id -> info needed by /undo
+_PENDING_TTL = 900
+_EDIT_ATTEMPTS = 3
+
+_YES_RE = re.compile(r"/?(?:confirm|yes|ok(?:ay)?|oke|y|ha|xa|да|давай|tasdiq\w*|push|yubor\w*|davom\w*|подтвер\w*)(?:\s+(?:yubor|push|tasdiqla|qil|ok|mayli|davom\s*et|давай))?")
+_NO_RE = re.compile(r"/?(?:cancel|no|nope|stop|yo['’ʻ`]?q|bekor(?:\s+qil)?|нет|отмена|не\s+надо)")
+_UNDO_RE = re.compile(r"/?(?:undo|orqaga\s+qayt\w*|qaytar|откат\w*)")
+
+
+def _norm_reply(text: str) -> str:
+    return re.sub(r"[^\w/'’ʻ`\s]", "", (text or "").lower()).strip()
+
+
+def _find_in_repo(name: str, lower_map: dict, base_map: dict) -> str | None:
+    n = (name or "").strip().lstrip("./").lower()
+    if not n:
+        return None
+    return lower_map.get(n) or base_map.get(n.rsplit("/", 1)[-1])
+
+
+def _resolve_target_file(route_target: str, text: str, repo_files: list[str]) -> str:
+    """The file the admin means: the one he names (also in a voice transcript) > the router's pick > the main file."""
+    files = [f for f in repo_files if f.lower().endswith(_EDITABLE_EXT)]
+    lower_map = {f.lower(): f for f in files}
+    base_map: dict[str, str] = {}
+    for f in files:
+        base_map.setdefault(f.rsplit("/", 1)[-1].lower(), f)
+    for tok in re.findall(r"[\w./-]+\.(?:py|txt|md|json|toml|ya?ml|html|css|js|cfg|ini)\b", text or "", flags=re.IGNORECASE):
+        hit = _find_in_repo(tok, lower_map, base_map)
+        if hit:
+            return hit
+    hit = _find_in_repo(route_target, lower_map, base_map)
+    if hit:
+        return hit
+    for cand in (GITHUB_MAIN_FILE, "main.py", "bot.py", "app.py"):
+        hit = _find_in_repo(cand, lower_map, base_map)
+        if hit:
+            return hit
+    return (route_target or GITHUB_MAIN_FILE or "main.py").strip().lstrip("/")
+
+
+def _apply_one_edit(src: str, find: str, replace: str) -> tuple[str | None, str]:
+    find = find.replace("\r\n", "\n")
+    replace = replace.replace("\r\n", "\n")
+    if not find.strip():
+        return None, "'find' is empty"
+    n = src.count(find)
+    if n == 1:
+        return src.replace(find, replace, 1), ""
+    if n > 1:
+        return None, f"'find' matches {n} places in the file; include more surrounding lines so it is unique"
+    # tolerant fallback: same lines, ignoring trailing spaces
+    s_lines = src.split("\n")
+    f_lines = [ln.rstrip() for ln in find.strip("\n").split("\n")]
+    k = len(f_lines)
+    hits = [i for i in range(len(s_lines) - k + 1) if all(s_lines[i + j].rstrip() == f_lines[j] for j in range(k))]
+    if len(hits) == 1:
+        i = hits[0]
+        rep_lines = replace.strip("\n").split("\n") if replace.strip("\n") else []
+        return "\n".join(s_lines[:i] + rep_lines + s_lines[i + k:]), ""
+    if len(hits) > 1:
+        return None, f"'find' matches {len(hits)} places in the file; include more surrounding lines so it is unique"
+    first = next((ln.strip() for ln in f_lines if ln.strip()), "")[:80]
+    return None, f"'find' text was not found in the file (first line: {first!r}). Copy it character-for-character from the current code"
+
+
+def apply_edits(src: str, edits) -> tuple[str, list[str]]:
+    errors: list[str] = []
+    out = src
+    if not isinstance(edits, list) or not edits:
+        return src, ["no edits were returned"]
+    for i, e in enumerate(edits, 1):
+        if not isinstance(e, dict):
+            errors.append(f"edit {i}: not an object")
+            continue
+        new, err = _apply_one_edit(out, str(e.get("find") or ""), str(e.get("replace") or ""))
+        if err:
+            errors.append(f"edit {i}: {err}")
+        else:
+            out = new
+    return out, errors
+
+
+def _defined_names(code: str) -> set[str]:
+    tree = ast.parse(code)
+    return {n.name for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))}
+
+
+def _undefined_names(code: str, filename: str):
+    """Names used but never defined (a guaranteed NameError at runtime). None if pyflakes is not installed."""
+    try:
+        from pyflakes.checker import Checker
+        import pyflakes.messages as pm
+    except ImportError:
+        return None
+    try:
+        checker = Checker(ast.parse(code, filename), filename)
+    except Exception:
+        return None
+    return {str(m.message_args[0]) for m in checker.messages if isinstance(m, pm.UndefinedName)}
+
+
+def validate_edit(old_code: str, new_code: str, filename: str) -> tuple[list[str], list[str]]:
+    """Returns (blocking_errors, warnings)."""
+    errors: list[str] = []
+    warnings: list[str] = []
+    if not new_code.strip() or len(new_code) < 50:
+        return ["the resulting file is empty"], warnings
+    if len(new_code) < 0.7 * len(old_code):
+        errors.append("the file would shrink by more than 30%; that looks like an accidental deletion")
+    if filename.endswith(".py"):
+        try:
+            compile(new_code, filename, "exec")
+        except SyntaxError as se:
+            return errors + [f"syntax error on line {se.lineno}: {se.msg}"], warnings
+        try:
+            removed = sorted(_defined_names(old_code) - _defined_names(new_code))
+            if removed:
+                warnings.append("removes/renames: " + ", ".join(removed[:15]))
+        except SyntaxError:
+            pass
+        before = _undefined_names(old_code, filename)
+        after = _undefined_names(new_code, filename)
+        if before is not None and after is not None:
+            fresh = sorted(after - before)
+            if fresh:
+                errors.append("undefined name(s) that would crash at runtime: " + ", ".join(fresh[:10]))
+    elif filename.endswith(".json"):
+        try:
+            json.loads(new_code)
+        except ValueError as je:
+            errors.append(f"invalid JSON: {je}")
+    return errors, warnings
+
+
+def _diff_text(old: str, new: str, filename: str) -> tuple[str, int, int]:
+    import difflib
+    lines = list(difflib.unified_diff(old.splitlines(), new.splitlines(), f"a/{filename}", f"b/{filename}", lineterm="", n=3))
+    added = sum(1 for l in lines if l.startswith("+") and not l.startswith("+++"))
+    removed = sum(1 for l in lines if l.startswith("-") and not l.startswith("---"))
+    return "\n".join(lines) + "\n", added, removed
+
+
+async def _ask_editor(parts: list, instruction: str, target_file: str, current_code: str, feedback: str = "") -> dict | None:
+    body = (f"Target file: `{target_file}`\n"
+            f"Admin instruction: {instruction or 'Update the bot according to the attached document.'}\n")
+    if feedback:
+        body += f"\nYOUR PREVIOUS ATTEMPT WAS REJECTED:\n{feedback}\nReturn a corrected, complete JSON answer.\n"
+    body += f"\n--- CURRENT CODE OF {target_file} ---\n{current_code}"
+    resp = await generate_with_retry(
+        contents=list(parts) + [body],
+        config=types.GenerateContentConfig(system_instruction=CODE_EDITOR_PROMPT, response_mime_type="application/json", temperature=0.1),
+        timeout=300,
+    )
+    return parse_json_safely(resp.text or "")
+
+
+async def _commit_edit(event, status_msg, admin_id: int, target: str, old_code: str, new_code: str, sha: str,
+                       commit_msg: str, summary: str, warnings: list[str]) -> None:
+    res = await github_commit_file(target, new_code if new_code.endswith("\n") else new_code + "\n", sha, commit_msg)
+    _last_commit[admin_id] = {"file": target, "old_code": old_code, "sha": res["sha"], "msg": commit_msg, "ts": time.time()}
+    warn = ("\n⚠️ Note: " + "; ".join(warnings)) if warnings else ""
+    await status_msg.edit(
+        f"✅ GitHub updated\n\n📄 File: {target}\n📝 Commit: {commit_msg}\n🔗 {res['url']}\n\n"
+        f"🛠 Changes:\n{summary}{warn}\n\n"
+        f"🚀 Render redeploys the main bot in ~1–2 minutes. Send /undo to revert this commit.",
+        parse_mode=None,
+    )
+
+
+async def edit_github_code_flow(event, admin_id: int, text: str, parts: list, route_target: str,
+                                repo_files: list[str], from_voice: bool) -> None:
+    if not GITHUB_TOKEN:
+        await event.reply("⚠️ `GITHUB_TOKEN` is missing in Render environment variables. Cannot push code changes.")
+        return
+    target = _resolve_target_file(route_target, text, repo_files)
+    status_msg = await event.reply(f"⚙️ Reading {target} from GitHub ({GITHUB_REPO}) and preparing the change...", parse_mode=None)
+    try:
+        current_code, file_sha = await github_get_file(target)
+        feedback = ""
+        result: dict | None = None
+        new_code = ""
+        warnings: list[str] = []
+        last_problem = "the AI returned no usable answer"
+        for attempt in range(1, _EDIT_ATTEMPTS + 1):
+            result = await _ask_editor(parts, text, target, current_code, feedback)
+            if not result:
+                feedback = "Your answer was not valid JSON. Return exactly the JSON object described."
+                last_problem = "the AI returned malformed JSON"
+                continue
+            if result.get("clarify"):
+                await status_msg.edit(f"❓ {result['clarify']}\n\nAnswer in a message (text or voice) and I will continue.", parse_mode=None)
+                return
+            candidate, errs = apply_edits(current_code, result.get("edits"))
+            if not errs:
+                verrs, warnings = validate_edit(current_code, candidate, target)
+                errs = verrs
+            if errs:
+                feedback = "\n".join(f"- {e}" for e in errs)
+                last_problem = "; ".join(errs)[:400]
+                log.warning("Code edit attempt %d/%d rejected: %s", attempt, _EDIT_ATTEMPTS, last_problem)
+                try:
+                    await status_msg.edit(f"⚙️ Checking the change (attempt {attempt}/{_EDIT_ATTEMPTS} needed a correction)...", parse_mode=None)
+                except Exception:
+                    pass
+                continue
+            new_code = candidate
+            break
+        else:
+            await status_msg.edit(f"❌ I could not produce a safe change after {_EDIT_ATTEMPTS} attempts, so nothing was committed.\nLast problem: {last_problem}\nTry describing the change more precisely.", parse_mode=None)
+            return
+
+        if not new_code or new_code == current_code:
+            await status_msg.edit("ℹ️ The code already does this (no change was needed), so nothing was committed.", parse_mode=None)
+            return
+
+        commit_msg = (result.get("commit_message") or f"AI update to {target}").strip()[:200]
+        summary = (result.get("summary_of_changes") or "Code updated.").strip()
+        diff, added, removed = _diff_text(current_code, new_code, target)
+        needs_confirm = from_voice or CODE_EDIT_CONFIRM or bool(warnings)
+
+        if not needs_confirm:
+            await _commit_edit(event, status_msg, admin_id, target, current_code, new_code, file_sha, commit_msg, summary, warnings)
+            return
+
+        _pending_edits[admin_id] = {"file": target, "sha": file_sha, "edits": result.get("edits"), "new_code": new_code,
+                                    "old_code": current_code, "commit_msg": commit_msg, "summary": summary,
+                                    "warnings": warnings, "ts": time.time()}
+        why = "this was ordered by voice" if from_voice else ("it removes or renames existing code" if warnings else "confirmation is switched on")
+        await status_msg.edit(
+            f"🧪 Change prepared and checked (syntax OK) for {target}: +{added} / −{removed} lines.\n\n"
+            f"📝 {commit_msg}\n\n🛠 {summary}\n"
+            + (f"\n⚠️ {'; '.join(warnings)}\n" if warnings else "")
+            + f"\nBecause {why}, nothing is pushed yet. Reply ha / yes to push it to GitHub, or yo'q / cancel to drop it.",
+            parse_mode=None,
+        )
+        f = io.BytesIO(diff.encode("utf-8"))
+        f.name = f"{target.rsplit('/', 1)[-1]}.diff"
+        await tg_client.send_file(event.chat_id, f, caption="📎 Exact diff (what will change)", force_document=True, parse_mode=None)
+    except Exception as e:
+        log.exception("GitHub AI edit error")
+        await status_msg.edit(f"❌ Failed to update GitHub:\n{e}", parse_mode=None)
+
+
+async def handle_edit_decision(event, admin_id: int, text: str) -> bool:
+    """'ha / yes / yo'q / /undo' answers for a prepared code edit. Returns True when the message was one of those."""
+    norm = _norm_reply(text)
+    if not norm or len(norm) > 30:
+        return False
+
+    if _UNDO_RE.fullmatch(norm):
+        last = _last_commit.get(admin_id)
+        if not last:
+            await event.reply("ℹ️ There is no commit of mine to undo in this session.", parse_mode=None)
+            return True
+        status = await event.reply(f"↩️ Reverting {last['file']}...", parse_mode=None)
+        try:
+            cur, sha = await github_get_file(last["file"])
+            if sha != last["sha"]:
+                await status.edit("⚠️ The file was changed on GitHub after my commit, so I will not overwrite it automatically. Please revert on GitHub.", parse_mode=None)
+                return True
+            res = await github_commit_file(last["file"], last["old_code"], sha, f"Revert: {last['msg']}"[:200])
+            _last_commit.pop(admin_id, None)
+            await status.edit(f"✅ Reverted.\n🔗 {res['url']}", parse_mode=None)
+        except Exception as e:
+            log.exception("Undo failed")
+            await status.edit(f"❌ Undo failed:\n{e}", parse_mode=None)
+        return True
+
+    pend = _pending_edits.get(admin_id)
+    if not pend:
+        return False
+    if time.time() - pend["ts"] > _PENDING_TTL:
+        _pending_edits.pop(admin_id, None)
+        return False
+    if _NO_RE.fullmatch(norm):
+        _pending_edits.pop(admin_id, None)
+        await event.reply("🗑 Cancelled. Nothing was pushed.", parse_mode=None)
+        return True
+    if not _YES_RE.fullmatch(norm):
+        return False
+
+    _pending_edits.pop(admin_id, None)
+    status = await event.reply(f"⏫ Pushing the change to {pend['file']}...", parse_mode=None)
+    try:
+        cur_code, cur_sha = await github_get_file(pend["file"])
+        new_code = pend["new_code"]
+        if cur_sha != pend["sha"]:       # file changed meanwhile: re-apply the same edits on the fresh code
+            new_code, errs = apply_edits(cur_code, pend["edits"])
+            verrs, _w = validate_edit(cur_code, new_code, pend["file"]) if not errs else ([], [])
+            if errs or verrs:
+                await status.edit("❌ The file changed on GitHub meanwhile and my edit no longer fits. Nothing was pushed; please send the instruction again.", parse_mode=None)
+                return True
+        await _commit_edit(event, status, admin_id, pend["file"], cur_code, new_code, cur_sha,
+                           pend["commit_msg"], pend["summary"], pend["warnings"])
+    except Exception as e:
+        log.exception("Confirmed push failed")
+        await status.edit(f"❌ Failed to update GitHub:\n{e}", parse_mode=None)
+    return True
+
+
 async def handle_admin_message(event):
     admin_id = event.sender_id or 0
     text = (event.raw_text or "").strip()
@@ -2562,6 +2964,22 @@ async def handle_admin_message(event):
         return
     if isinstance(event.media, MessageMediaPhoto) and media.image_bytes:
         _last_admin_photo[admin_id] = (media.image_bytes, now_ts)
+
+    # Voice message -> transcript; from here on it behaves exactly like typed text
+    from_voice = False
+    if media.audio_part is not None:
+        if not ai_client:
+            await event.reply("⚠️ GEMINI_API_KEY is not configured, so I cannot understand voice messages.")
+            return
+        heard = await voice_to_text(event, media)
+        if heard is None:
+            return
+        text = f"{text}\n{heard}".strip() if text else heard
+        low = text.lower()
+        from_voice = True
+
+    if await handle_edit_decision(event, admin_id, text):
+        return
 
     if _is_results_text(text):
         ok = await notify_admins_about_winners(text, chat=None, source="admin-test")
@@ -2586,7 +3004,9 @@ async def handle_admin_message(event):
             "• *\"add this to tomorrow 20:00, 90 sec\"* → forwarded to the main bot\n"
             "• Send his YouTube video links → I learn the teacher's solving style (`/style`, `/style_off`, `/style_reset`)\n"
             "• `/lang uz|ru|en|auto` → reply language\n"
-            "• `/stats`, `/queue`, `/backup`, or ask me to edit the bot code on GitHub."
+            "• 🎙 Voice messages work everywhere: speak any command or question in Uzbek/Russian/English\n"
+            "• Ask me to change `main.py` (text or voice) → I patch it, verify it, push to GitHub; `/undo` reverts the last commit. Voice-ordered edits wait for your *ha / yes*.\n"
+            "• `/stats`, `/queue`, `/backup`"
         )
         return
 
@@ -2797,66 +3217,7 @@ async def handle_admin_message(event):
         return
 
     if intent == "edit_github_code":
-        if not GITHUB_TOKEN:
-            await event.reply("⚠️ `GITHUB_TOKEN` is missing in Render environment variables. Cannot push code changes.")
-            return
-
-        target_file = route.get("target_file", "bot.py")
-        status_msg = await event.reply(f"⚙️ Reading `{target_file}` from GitHub (`{GITHUB_REPO}`) and generating code updates...")
-
-        try:
-            current_code, file_sha = await github_get_file(target_file)
-
-            editor_contents = list(parts)
-            editor_contents.append(
-                f"Target file: `{target_file}`\n"
-                f"Admin instruction: {text or 'Update the bot according to the attached document.'}\n\n"
-                f"--- CURRENT CODE OF {target_file} ---\n{current_code}"
-            )
-
-            e_resp = await generate_with_retry(
-                contents=editor_contents,
-                config=types.GenerateContentConfig(
-                    system_instruction=CODE_EDITOR_PROMPT,
-                    response_mime_type="application/json",
-                    temperature=0.1,
-                ),
-                timeout=240,
-            )
-            edit_result = parse_json_safely(e_resp.text)
-            if not edit_result:
-                await status_msg.edit("❌ AI returned malformed JSON while editing code. Please retry.")
-                return
-
-            updated_code = (edit_result.get("updated_code") or "").strip()
-            commit_msg = edit_result.get("commit_message") or f"AI update to {target_file}"
-            summary = edit_result.get("summary_of_changes") or "Code updated successfully."
-
-            if not updated_code or len(updated_code) < 50:
-                await status_msg.edit("❌ AI generated an invalid/empty file. Aborted commit for safety.")
-                return
-            if len(updated_code) < 0.5 * len(current_code):
-                await status_msg.edit("❌ The AI output looks truncated (less than half the original size). Aborted commit for safety.")
-                return
-            if target_file.endswith(".py"):
-                try:
-                    compile(updated_code, target_file, "exec")
-                except SyntaxError as se:
-                    await status_msg.edit(f"❌ The generated code has a syntax error (line {se.lineno}): `{se.msg}`. Nothing was committed.")
-                    return
-
-            commit_url = await github_update_file(target_file, updated_code + "\n", file_sha, commit_msg)
-            await status_msg.edit(
-                f"✅ **GitHub Repository Updated Successfully!**\n\n"
-                f"📄 **File:** `{target_file}`\n"
-                f"📝 **Commit:** `{commit_msg}`\n"
-                f"🔗 **Link:** {commit_url}\n\n"
-                f"🛠 **Changes Made:**\n{summary}\n\n"
-                f"🚀 *Render will automatically redeploy the main bot with these changes in ~1–2 minutes.*"
-            )
-        except Exception as e:
-            log.exception("GitHub AI edit error")
-            await status_msg.edit(f"❌ **Failed to update GitHub:**\n`{e}`")
+        await edit_github_code_flow(event, admin_id, text, parts, route.get("target_file", ""), repo_files, from_voice)
         return
 
     clean_reply = _extract_reply_if_raw_json(route.get("reply", "")) or "Ready! Send me an SAT question, a PDF, or ask for statistics."
@@ -2875,7 +3236,7 @@ async def handle_student_message(event, sender):
         await event.reply(
             "👋 Hi! Welcome to SAT 800 League Support 🎯\n\n"
             "I'm here for you 24/7:\n"
-            "📸 send me any SAT question (photo, PDF or text) → step-by-step solution, diagram and a PDF ✅\n"
+            "📸 send me any SAT question (photo, PDF, text or a 🎙 voice message) → step-by-step solution, diagram and a PDF ✅\n"
             "💬 or just chat with me: SAT strategy, study plans, Desmos tricks, motivation 💪\n\n"
             "What shall we start with? 😊",
             parse_mode=None,
@@ -2892,8 +3253,16 @@ async def handle_student_message(event, sender):
         if media.error:
             await event.reply(media.error, parse_mode=None)
             return
+        if media.audio_part is not None:     # voice message -> text, then the normal flow
+            if not ai_client:
+                await event.reply("⚠️ AI Support is temporarily offline (GEMINI_API_KEY missing).")
+                return
+            heard = await voice_to_text(event, media)
+            if heard is None:
+                return
+            raw_text = f"{raw_text}\n{heard}".strip() if raw_text else heard
         if not media.present and not raw_text:
-            await event.reply("📎 Please send an SAT question as text, a photo, or a PDF.", parse_mode=None)
+            await event.reply("📎 Please send an SAT question as text, a voice message, a photo, or a PDF.", parse_mode=None)
             return
 
         conn.execute("""
