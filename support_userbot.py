@@ -135,6 +135,39 @@ _FUNC_NAMES = "cos|sin|tan|cot|sec|csc|log|ln|min|max|arcsin|arccos|arctan"
 _SUPERSCRIPTS = {"2": "²", "3": "³"}
 
 
+def _looks_like_math(inner: str) -> bool:
+    """Is the text between two $ signs a math expression (strip the $) rather than money (keep it)?"""
+    if re.search(r"\\[A-Za-z]+", inner):
+        return True
+    if inner != inner.strip() or not inner.strip():
+        return False                      # "$10 + $5" style money: padded, not LaTeX
+    if re.search(r"[A-Za-z]{3,}\s+[A-Za-z]{3,}", inner):
+        return False                      # two plain words -> prose
+    if any(c in inner for c in "^=+*/()<>_"):
+        return True
+    if re.fullmatch(r"[A-Za-z]\d*", inner):
+        return True                       # $x$, $y$, $x1$
+    return bool(re.fullmatch(r"-?\d+(?:\.\d+)?", inner))  # $12$
+
+
+def _strip_dollar_math(line: str) -> str:
+    """Remove inline-math $...$ delimiters but keep currency like $5.00."""
+    idx = [i for i, c in enumerate(line) if c == "$"]
+    if len(idx) < 2:
+        return line
+    out, pos, k = [], 0, 0
+    while k < len(idx) - 1:
+        i, j = idx[k], idx[k + 1]
+        if _looks_like_math(line[i + 1:j]):
+            out.append(line[pos:i])
+            out.append(line[i + 1:j])
+            pos, k = j + 1, k + 2
+        else:
+            k += 1
+    out.append(line[pos:])
+    return "".join(out)
+
+
 def clean_math_text(text: str) -> str:
     """Turn model output (possibly with LaTeX / markdown) into clean readable plain text."""
     if not text:
@@ -148,12 +181,16 @@ def clean_math_text(text: str) -> str:
     had_latex = "\\" in s
     # Strip math delimiters only when they really wrap LaTeX, so "$5.00" survives
     s = re.sub(r"\$\$(.+?)\$\$", r"\1", s, flags=re.DOTALL)
-    s = re.sub(r"\$([^$\n]*\\[^$\n]*)\$", r"\1", s)
+    s = "\n".join(_strip_dollar_math(line) for line in s.split("\n"))
     s = s.replace("\\(", "").replace("\\)", "").replace("\\[", "").replace("\\]", "")
 
     for _ in range(3):  # nested fractions / roots
-        s = re.sub(r"\\[dt]?frac\s*\{([^{}]*)\}\s*\{([^{}]*)\}",
-                   lambda m: "/".join(g if re.fullmatch(r"-?[\w.]+", g.strip()) else f"({g})" for g in (m.group(1), m.group(2))), s)
+        def _frac(m):
+            parts = [g if re.fullmatch(r"-?[\w.]+", g.strip()) else f"({g})" for g in (m.group(1), m.group(2))]
+            out = "/".join(parts)
+            nxt = m.string[m.end():m.end() + 1]
+            return f"({out})" if nxt and (nxt.isalnum() or nxt == "(") else out
+        s = re.sub(r"\\[dt]?frac\s*\{([^{}]*)\}\s*\{([^{}]*)\}", _frac, s)
         s = re.sub(r"\\sqrt\s*\{([^{}]*)\}", lambda m: "√" + (m.group(1) if re.fullmatch(r"\w+", m.group(1)) else f"({m.group(1)})"), s)
         s = re.sub(r"\\(?:text|mathrm|textbf|mathbf|operatorname)\s*\{([^{}]*)\}", r"\1", s)
     s = s.replace("\\sqrt", "√")
@@ -174,7 +211,7 @@ def clean_math_text(text: str) -> str:
     s = re.sub(r"^\s{0,3}#{1,6}\s*", "", s, flags=re.MULTILINE)
     s = re.sub(r"^\s*[\*\-]\s+", "• ", s, flags=re.MULTILINE)
 
-    s = s.replace("⟂", "⊥")
+    s = s.replace("⟂", "⊥").replace("->", "→").replace("<=", "≤").replace(">=", "≥")
     s = re.sub(r"[ \t]+\n", "\n", s)
     s = re.sub(r"\n{3,}", "\n\n", s)
     return s.strip()
@@ -1358,7 +1395,7 @@ The question may arrive as text, a photo, or a PDF. If a PDF/photo contains seve
 
 STRICT RULES:
 1. {LANGUAGE_RULE}
-2. NEVER write LaTeX commands like $, $$, \\frac, \\pm, \\pi, \\text, \\div, \\cos, \\sin, or \\circ. Always write plain readable math using ±, π, √, ², °, cos, sin, ×, /.
+2. NEVER wrap math in dollar signs and NEVER write LaTeX commands like \\frac, \\pm, \\pi, \\text, \\div, \\cos, \\sin, or \\circ. Write x + 13y, NOT $x + 13y$. The $ sign is only for money (e.g. $5.00). Always write plain readable math using ±, π, √, ², °, cos, sin, ×, /.
 3. NEVER output JSON, code blocks, markdown headings or escaped \\n strings. Plain text with real line breaks only.
 4. Before stating the final answer, check the result (and EVERY option A, B, C, D when options exist) carefully with exact arithmetic so your final letter/value is 100% consistent with your steps.
 5. If the image/PDF is unreadable or no question is visible, say so in one sentence and ask for a clearer photo.
