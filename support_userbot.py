@@ -6,6 +6,7 @@ import json
 import logging
 import math
 import os
+import random
 import re
 import sqlite3
 import tempfile
@@ -1951,18 +1952,172 @@ def _looks_like_solve_request(text: str, has_media: bool) -> bool:
 # ================= SAT QUESTION GENERATOR (admin: "misol tuzib ber") =================
 _last_generated: dict[int, dict] = {}   # admin_id -> {image, answer, time_limit, text, ts}
 
-GEN_QUESTION_PROMPT = """You are an expert SAT question writer for 'SAT 800 League'. Write ONE brand-new, original, exam-quality SAT question in ENGLISH, following the digital SAT style.
-The admin's request (may be Uzbek/Russian/English, may name a topic, section or difficulty) is given below. If nothing is specified, pick a Math question of medium-hard difficulty.
-RULES:
+GEN_QUESTION_PROMPT = """You are the head question writer of an elite SAT prep school ('SAT 800 League'). Write ONE brand-new, original, exam-quality digital-SAT question in ENGLISH.
+
+DIFFICULTY SCALE (the request states which one is required):
+- HARD (default): the kind of question only ~25% of strong students get right (Module 2 hard level, aimed at 750-800 scorers). It MUST need 3 or more distinct reasoning steps OR one non-obvious insight (a hidden structure, a parameter, 'no solution / infinitely many solutions' logic, combining two topics, a trap where partial work leads to a tempting wrong choice). FORBIDDEN for hard: direct substitution, one-step rearranging a formula, a plain Pythagorean triple, a question solvable by a single obvious formula.
+- MEDIUM: 2-3 steps, one clear idea. EASY: 1-2 steps.
+
+STYLE REFERENCES (match this level and phrasing; NEVER copy these):
+ Example 1 (hard, multiple choice): "The binomial x + 13y is a factor of which of the following?" A) x^2 + 14xy + 13y^2  B) x^2 + 14xy + 14y^2  C) x^2 + 39xy + 39y^2  D) x^2 + 28xy + 42y^2   (needs factor logic / testing structure, distractors are near-misses)
+ Example 2 (hard, student-produced response): "In right triangle XYZ, angles X and Z are acute. Point R lies on XZ such that YR is perpendicular to XZ. The measure of angle XZY is a°, the measure of angle XYR is b°, and the length of XY is 19. If sin a° = 12/13, what is the value of tan b°?"   (needs angle chasing + similar triangles + trig, answer is a clean fraction)
+
+QUALITY RULES:
+- Distractors must come from realistic mistakes (sign errors, partial work, wrong formula), never absurd values.
+- Exactly ONE correct answer; all given data must be consistent and sufficient. Clean final answers (integers or simple fractions) unless the topic needs otherwise.
+- Use exam-style wording, variable names and phrasing; vary the context (pure algebra, word problem, geometry, data).
+- About 40% of the time use a student-produced response (choices = null) when the topic allows it; for those the answer must be a single number or simple fraction.
 - Plain readable math only: no LaTeX, no $ signs, no markdown. Use ±, π, √, ², ³, °, ≤, ≥, ×, /.
-- Multiple choice with exactly 4 choices A-D (one correct, plausible distractors from typical mistakes), OR a student-produced response (choices = null) when that fits the topic.
-- The question must have exactly ONE correct answer. Compute it with exact arithmetic and verify it (and every choice) before you answer.
-- If the question needs a figure (geometry, graph, table), describe it fully in the text so a diagram can be drawn from it; never leave out data needed to solve it.
-- Reading & Writing questions need a short original passage (25-70 words) in "passage".
+- If a figure is essential, describe all its data fully in the text (lengths, angles, points).
+- Reading & Writing questions need a short original passage (30-80 words) in "passage" and must test a subtle point (inference, transitions, evidence, boundaries).
+- Compute the answer with exact arithmetic and verify every choice before answering.
+
 Output ONLY valid JSON:
 {"section": "Math" | "Reading and Writing", "topic": "short topic name", "difficulty": "easy|medium|hard",
- "passage": "" , "question": "question text", "choices": {"A": "...", "B": "...", "C": "...", "D": "..."} | null,
- "answer": "B or 3/4 or 12", "solution": "brief correct solution, 2-5 lines"}"""
+ "passage": "", "question": "question text", "choices": {"A": "...", "B": "...", "C": "...", "D": "..."} | null,
+ "answer": "B or 3/4 or 12", "solution": "correct solution, 3-8 short lines"}"""
+
+CRITIC_PROMPT = """You are a strict SAT question reviewer. You get a question WITHOUT its answer key.
+1. Solve it completely from scratch with exact arithmetic. If it has choices, give the LETTER as my_answer, otherwise the exact number/fraction.
+2. Rate its true difficulty for strong students on a 1-10 scale where: direct substitution / one-step rearranging = 2-3; ordinary 2-3 step problem = 4-6; real SAT Module-2 hard (3+ steps or a non-obvious insight, tempting traps) = 8-10.
+3. Check validity: exactly one correct answer, enough and consistent data, no ambiguity.
+Output ONLY JSON: {"my_answer": "...", "solution_steps": 0, "difficulty": 0, "unique_answer": true, "problems": "short note of any flaw, or empty"}"""
+
+_HARD_TOPICS = [
+    "systems of equations with no solution / infinitely many solutions (parameter k)",
+    "quadratic with a parameter: discriminant, number of real solutions",
+    "factor / remainder theorem with polynomials",
+    "equivalent expressions and rewriting quadratics (completing the square, vertex form)",
+    "rational equations with extraneous solutions",
+    "circle equation: completing the square, tangent lines, center and radius from conditions",
+    "right-triangle trigonometry with an altitude / similar triangles (sin, cos, tan)",
+    "radians, arc length, sector area and central angles",
+    "exponential growth/decay word problem with changing rates",
+    "function transformations and composite functions f(g(x))",
+    "absolute value equations and inequalities with a parameter",
+    "linear inequalities in word problems with constraints (two-variable)",
+    "volume / surface area ratios of solids when dimensions are scaled",
+    "conditional probability from a two-way table",
+    "standard deviation, mean and median changes when data is altered",
+    "line of best fit, interpreting slope and intercept in context",
+    "nonlinear systems: line intersecting a parabola or circle",
+    "polygon angle chasing with parallel lines and isosceles triangles",
+    "percent change chains and reverse percent problems",
+    "complex numbers / i powers combined with algebra",
+]
+
+
+def _requested_difficulty(text: str) -> str:
+    low = (text or "").lower()
+    if re.search(r"\b(easy|oson|yengil|simple|oddiy)\b", low):
+        return "easy"
+    if re.search(r"\b(medium|normal)\b|o['‘’`ʼ]?rta", low):
+        return "medium"
+    return "hard"
+
+
+def _recent_topics() -> list[str]:
+    try:
+        return list(json.loads(get_setting("gen_recent_topics", "[]")))[-12:]
+    except Exception:
+        return []
+
+
+def _remember_topic(topic: str) -> None:
+    r = _recent_topics()
+    r.append(str(topic)[:120])
+    set_setting("gen_recent_topics", json.dumps(r[-12:]))
+
+
+def _question_as_text(q: dict) -> str:
+    out = []
+    if q.get("passage"):
+        out.append(clean_math_text(str(q["passage"])))
+    out.append(clean_math_text(str(q.get("question") or "")))
+    if isinstance(q.get("choices"), dict):
+        out += [f"{k}) {clean_math_text(str(v))}" for k, v in q["choices"].items()]
+    return "\n".join(out)
+
+
+async def build_verified_question(text: str, difficulty: str, on_status=None) -> tuple[dict | None, str, str]:
+    """Generate -> independent solve + difficulty rating -> regenerate (max 4 tries) until it is correct AND hard enough.
+    Returns (question, note, rating_text)."""
+    need = {"hard": 8, "medium": 5, "easy": 1}[difficulty]
+    recent = _recent_topics()
+    pool = [t for t in _HARD_TOPICS if t not in recent] or _HARD_TOPICS
+    suggested = random.choice(pool)
+    feedback = ""
+    best = None   # (rank, q, note, rating)
+    for attempt in range(1, 5):
+        if on_status:
+            await on_status("🧠 Writing a new question..." if attempt == 1 else f"🔁 Making it better (try {attempt}/4)...")
+        prompt = (f"Admin request: {text or 'a hard SAT Math question'}\n"
+                  f"REQUIRED DIFFICULTY: {difficulty.upper()}\n"
+                  f"Suggested topic (use ONLY if the admin named no topic/section): {suggested}\n"
+                  f"Recently used topics (do not repeat): {'; '.join(recent) or 'none'}\n{feedback}")
+        try:
+            resp = await generate_with_retry(
+                contents=[prompt],
+                config=types.GenerateContentConfig(system_instruction=GEN_QUESTION_PROMPT,
+                                                   response_mime_type="application/json", temperature=0.9),
+                timeout=150)
+        except Exception:
+            log.exception("question generation attempt failed")
+            continue
+        q = parse_json_safely(resp.text or "")
+        if not q or not q.get("question") or not str(q.get("answer", "")).strip():
+            feedback = "\nPrevious output was malformed or incomplete. Return complete valid JSON."
+            continue
+        key = str(q["answer"]).strip()
+        qtext = _question_as_text(q)
+
+        if on_status:
+            await on_status("🔎 Checking the answer and difficulty...")
+        c: dict = {}
+        try:
+            cr = await generate_with_retry(
+                contents=[f"QUESTION:\n{qtext}"],
+                config=types.GenerateContentConfig(system_instruction=CRITIC_PROMPT,
+                                                   response_mime_type="application/json", temperature=0.1),
+                retries=2, timeout=120)
+            c = parse_json_safely(cr.text or "") or {}
+        except Exception:
+            log.exception("question critic failed")
+        try:
+            diff = float(c.get("difficulty"))
+        except (TypeError, ValueError):
+            diff = None
+        match = bool(c) and _norm_answer(str(c.get("my_answer", ""))) == _norm_answer(key)
+        unique = bool(c.get("unique_answer", True)) if c else True
+        hard_enough = diff is None or diff >= need
+        rating = f"{int(diff)}/10" if diff is not None else "n/a"
+
+        if c and match and unique and hard_enough:
+            return q, "", rating
+        note = ""
+        if not c:
+            note = "\n\n⚠️ Not independently verified (checker unavailable). Please check the answer."
+        elif not match:
+            note = f"\n\n⚠️ Independent solver got {c.get('my_answer')}, answer key says {key}. Please verify before posting."
+        elif not unique:
+            note = "\n\n⚠️ The checker thinks the answer may be ambiguous. Please verify."
+        elif not hard_enough:
+            note = f"\n\nℹ️ Difficulty rated {rating}, lower than requested."
+        rank = (1 if match and unique else 0, diff or 0)
+        if best is None or rank > best[0]:
+            best = (rank, q, note, rating)
+        reasons = []
+        if c and not match:
+            reasons.append("an independent solver got a different answer, so the key or the question is wrong/ambiguous")
+        if c and not unique:
+            reasons.append(f"it is ambiguous or inconsistent: {c.get('problems', '')}")
+        if not hard_enough:
+            reasons.append(f"it was rated only {rating} but must be {difficulty.upper()} (at least {need}/10); it needs more steps or a hidden insight, not a direct formula")
+        feedback = ("\nYOUR PREVIOUS QUESTION WAS REJECTED: " + "; ".join(reasons or ["unknown problem"]) +
+                    f".\nRejected question (do NOT reuse it): {qtext[:600]}\nWrite a completely different, better question.")
+    if best:
+        return best[1], best[2], best[3]
+    return None, "", ""
 
 
 def _wrap_px(draw, text: str, font, max_w: int) -> list[str]:
@@ -2077,50 +2232,41 @@ def _norm_answer(a: str) -> str:
 
 async def generate_sat_question_flow(event, text: str, admin_id: int) -> None:
     status = await event.reply("🧠 Creating a new SAT question...", parse_mode=None)
+    last = {"t": ""}
+
+    async def on_status(msg: str):
+        if msg != last["t"]:
+            last["t"] = msg
+            try:
+                await status.edit(msg)
+            except Exception:
+                pass
+
     try:
+        difficulty = _requested_difficulty(text)
         async with tg_client.action(event.chat_id, "typing"):
-            resp = await generate_with_retry(
-                contents=[f"Admin request: {text or 'a medium-hard SAT Math question'}"],
-                config=types.GenerateContentConfig(system_instruction=GEN_QUESTION_PROMPT,
-                                                   response_mime_type="application/json", temperature=0.8),
-                timeout=120,
-            )
-        q = parse_json_safely(resp.text or "")
-        if not q or not q.get("question") or not str(q.get("answer", "")).strip():
-            await status.edit("❌ The question came out malformed. Please try again.")
+            q, note, rating = await build_verified_question(text, difficulty, on_status)
+        if not q:
+            await status.edit("❌ I could not produce a valid question (AI is busy). Please try again.")
             return
         ans = str(q["answer"]).strip()
-        qtext = clean_math_text(str(q.get("passage") or "") + "\n" + str(q["question"]))
-        if isinstance(q.get("choices"), dict):
-            qtext += "\n" + "\n".join(f"{k}) {clean_math_text(str(v))}" for k, v in q["choices"].items())
+        qtext = _question_as_text(q)
 
+        await on_status("🎨 Drawing the question picture...")
         diagram = await make_diagram_png([], qtext, str(q.get("solution") or ""))
         jpeg = await asyncio.to_thread(render_question_jpeg, q, diagram)
 
-        # independent check: solve the finished picture from scratch and compare with the answer key
-        warn = ""
-        try:
-            chk = await generate_with_retry(
-                contents=[types.Content(role="user", parts=[
-                    types.Part.from_bytes(data=jpeg, mime_type="image/jpeg"),
-                    types.Part.from_text(text="Solve this SAT question and give the exact final answer.")])],
-                config=types.GenerateContentConfig(system_instruction=get_student_prompt(), temperature=0.1),
-                retries=2, timeout=90,
-            )
-            got = _final_answer_line(chk.text or "")
-            if got and _norm_answer(got) != _norm_answer(ans):
-                warn = f"\n\n⚠️ Independent check gave: {got}. Answer key says: {ans}. Please verify before posting."
-        except Exception:
-            log.exception("question self-check skipped")
-
+        _remember_topic(q.get("topic") or "")
         _last_generated[admin_id] = {"image": jpeg, "answer": ans, "time_limit": 180,
-                                     "text": qtext, "ts": time.time()}
+                                     "text": qtext, "solution": str(q.get("solution") or ""), "ts": time.time()}
         _last_admin_photo[admin_id] = (jpeg, time.time())   # so "give me answer" works on it too
 
+        verified = "✅ Verified by an independent solver" if not note else ""
         f = io.BytesIO(jpeg)
         f.name = "sat_question.jpg"
         cap = (f"📝 {q.get('section', 'SAT')} · {q.get('topic', '')} · {q.get('difficulty', '')}\n"
-               f"✅ Answer: {ans}{warn}\n\n"
+               f"🔥 Difficulty check: {rating}\n"
+               f"✅ Answer: {ans}\n{verified}{note}\n\n"
                "Like it? Say: \"add this to tomorrow 20:00, 90 sec\". Want another? Say: \"another question\".")
         await status.delete()
         await tg_client.send_file(event.chat_id, f, caption=cap[:1000], reply_to=event.id, parse_mode=None)
