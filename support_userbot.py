@@ -13,6 +13,7 @@ import tempfile
 import threading
 import time
 from collections import defaultdict
+from html import escape as _esc
 from datetime import datetime, timedelta, timezone
 
 import aiohttp
@@ -73,6 +74,9 @@ SEND_PDF_ON_ADD = os.getenv("SEND_PDF_ON_ADD", "1").strip() not in ("0", "false"
 ADMIN_TZ_HOURS = int(os.getenv("ADMIN_TZ_HOURS", "5") or 5)   # Uzbekistan = UTC+5
 # set to 1 only if the main bot's /add accepts a 4th field "HH:MM"
 ADD_INCLUDE_TIME = os.getenv("ADD_INCLUDE_TIME", "0").strip() in ("1", "true", "yes")
+
+# Optional: only watch these chats for the main bot's "Question Closed / Daily TOP-3" posts (comma-separated chat ids). Empty = any chat.
+RESULTS_CHAT_IDS = {int(x.strip()) for x in os.getenv("RESULTS_CHAT_IDS", "").split(",") if x.strip().lstrip("-").isdigit()}
 
 MAX_UPLOAD_MB = 15  # Gemini inline limit is ~20 MB per request
 DB_PATH = os.getenv("DB_PATH", "support_data.db")
@@ -2431,6 +2435,120 @@ async def schedule_question_flow(event, text: str, admin_id: int) -> bool:
     return True
 
 
+
+# ================= DAILY WINNERS -> NOTIFY ALL ADMINS =================
+_WIN_DATE_RE = re.compile(r"Question Closed\s*\(([^)]*)\)", re.IGNORECASE)
+_WIN_ANS_RE = re.compile(r"Correct answer:\s*(.+)", re.IGNORECASE)
+_WIN_LINE_RE = re.compile(r"^[ \t]*(🥇|🥈|🥉|\d+[.)])[ \t]*(.+?)[ \t]+[—–-]+[ \t]+(\d+)[ \t]*pts?[ \t]*\((\d+:\d{2})\)", re.MULTILINE)
+_MEDAL_FALLBACK = {1: "🥇", 2: "🥈", 3: "🥉"}
+
+
+def _is_results_text(text: str) -> bool:
+    t = text or ""
+    return bool(re.search(r"Question Closed", t, re.IGNORECASE) and re.search(r"TOP", t) and _WIN_LINE_RE.search(t))
+
+
+def parse_results_text(text: str) -> dict:
+    d = _WIN_DATE_RE.search(text)
+    a = _WIN_ANS_RE.search(text)
+    winners = []
+    for i, m in enumerate(_WIN_LINE_RE.finditer(text), 1):
+        medal = m.group(1) if m.group(1) in ("🥇", "🥈", "🥉") else _MEDAL_FALLBACK.get(i, f"{i}.")
+        winners.append({"medal": medal, "name": m.group(2).strip(), "pts": m.group(3), "time": m.group(4)})
+    return {"date": d.group(1).strip() if d else "", "answer": a.group(1).strip() if a else "", "winners": winners}
+
+
+async def _resolve_winner(chat, name: str) -> list[dict]:
+    """Find Telegram users behind a display name: first the chat's members, then people who wrote to this support account."""
+    found: dict[int, dict] = {}
+    low = name.strip().lower()
+    if chat is not None:
+        try:
+            async for u in tg_client.iter_participants(chat, search=name, limit=15):
+                full = f"{u.first_name or ''} {u.last_name or ''}".strip().lower()
+                if full == low or (u.username or "").lower() == low.lstrip("@") or (u.first_name or "").strip().lower() == low:
+                    found[u.id] = {"id": u.id, "username": u.username or "", "name": f"{u.first_name or ''} {u.last_name or ''}".strip()}
+        except Exception:
+            log.info("participant search unavailable for this chat")
+    try:
+        for r in conn.execute("SELECT user_id, username, full_name FROM students WHERE lower(full_name)=? OR lower(username)=?",
+                              (low, low.lstrip("@"))).fetchall():
+            found.setdefault(r["user_id"], {"id": r["user_id"], "username": r["username"] or "", "name": r["full_name"]})
+    except Exception:
+        log.exception("winner lookup in students table failed")
+    return list(found.values())
+
+
+def _fmt_person(u: dict) -> str:
+    label = f"@{u['username']}" if u["username"] else f'<a href="tg://user?id={u["id"]}">{_esc(u["name"] or "open chat")}</a>'
+    return f"{label} (ID {u['id']})"
+
+
+async def notify_admins_about_winners(text: str, chat=None, source: str = "") -> bool:
+    res = parse_results_text(text)
+    if not res["winners"]:
+        return False
+    lines = [f"🏆 <b>Daily winners</b>" + (f" · {_esc(res['date'])}" if res["date"] else "")]
+    if res["answer"]:
+        lines.append(f"✅ Correct answer: <b>{_esc(res['answer'])}</b>")
+    lines.append("")
+    for w in res["winners"]:
+        cands = await _resolve_winner(chat, w["name"])
+        stat = f"{w['pts']} pts · {w['time']}"
+        if len(cands) == 1:
+            who = _fmt_person(cands[0])
+        elif len(cands) > 1:
+            who = "⚠️ several people share this name: " + "; ".join(_fmt_person(c) for c in cands[:4])
+        else:
+            who = "⚠️ could not identify (open the chat and look for this exact name)"
+        lines.append(f"{w['medal']} <b>{_esc(w['name'])}</b> — {who}\n      {stat}")
+    lines += ["", "🎁 Contact the winners to hand over the reward."]
+    msg = "\n".join(lines)
+    sent = 0
+    for aid in ADMIN_IDS:
+        try:
+            await tg_client.send_message(aid, msg, parse_mode="html", link_preview=False)
+            sent += 1
+        except Exception:
+            log.exception("could not notify admin %s", aid)
+    return sent > 0
+
+
+def _seen_result(key: str) -> bool:
+    try:
+        seen = json.loads(get_setting("winners_seen", "[]"))
+    except Exception:
+        seen = []
+    if key in seen:
+        return True
+    seen.append(key)
+    set_setting("winners_seen", json.dumps(seen[-60:]))
+    return False
+
+
+@tg_client.on(events.NewMessage(incoming=True, func=lambda e: not e.is_private))
+@tg_client.on(events.MessageEdited(func=lambda e: not e.is_private))
+async def on_results_message(event):
+    try:
+        text = event.raw_text or ""
+        if not _is_results_text(text):
+            return
+        if RESULTS_CHAT_IDS and event.chat_id not in RESULTS_CHAT_IDS:
+            return
+        sender = await event.get_sender()
+        if getattr(sender, "bot", False) and MAIN_BOT_USERNAME:
+            if (getattr(sender, "username", "") or "").lower() != MAIN_BOT_USERNAME.lstrip("@").lower():
+                return                      # a different bot -> ignore
+        elif sender is not None and not getattr(sender, "bot", False) and not getattr(event, "is_channel", False):
+            return                          # a normal user typed it -> ignore (no spoofing)
+        res = parse_results_text(text)
+        if _seen_result(f"{event.chat_id}:{res['date']}:{res['answer']}:{len(res['winners'])}"):
+            return
+        await notify_admins_about_winners(text, chat=await event.get_chat(), source="chat")
+    except Exception:
+        log.exception("results listener failed")
+
+
 # ================= ADMIN HANDLER =================
 async def handle_admin_message(event):
     admin_id = event.sender_id or 0
@@ -2444,6 +2562,11 @@ async def handle_admin_message(event):
         return
     if isinstance(event.media, MessageMediaPhoto) and media.image_bytes:
         _last_admin_photo[admin_id] = (media.image_bytes, now_ts)
+
+    if _is_results_text(text):
+        ok = await notify_admins_about_winners(text, chat=None, source="admin-test")
+        await event.reply("✅ Winners message sent to all admins." if ok else "⚠️ No winners found in this text.")
+        return
 
     if low in ("/stats", "stats", "/users"):
         await event.reply(generate_stats_report())
