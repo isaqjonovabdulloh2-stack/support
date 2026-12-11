@@ -25,7 +25,7 @@ matplotlib.use("Agg")
 from matplotlib.figure import Figure  # noqa: E402  (OO API = thread-safe, no pyplot global state)
 from matplotlib.patches import Arc, Circle, Polygon  # noqa: E402
 from PIL import Image  # noqa: E402
-from telethon import TelegramClient, events  # noqa: E402
+from telethon import TelegramClient, events, functions  # noqa: E402
 from telethon.sessions import StringSession  # noqa: E402
 from telethon.tl.types import MessageMediaDocument, MessageMediaPhoto  # noqa: E402
 
@@ -112,7 +112,8 @@ CREATE TABLE IF NOT EXISTS style_sources (
 """)
 
 ai_client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
-tg_client = TelegramClient(StringSession(SESSION_STRING), API_ID, API_HASH)
+tg_client = TelegramClient(StringSession(SESSION_STRING), API_ID, API_HASH,
+                           connection_retries=-1, retry_delay=3, auto_reconnect=True)
 
 # Stores last photo per admin so "send photo first, then command next" works seamlessly
 _last_admin_photo: dict[int, tuple[bytes, float]] = {}
@@ -2596,6 +2597,33 @@ async def send_db_backup(force: bool = False):
             os.remove(tmp_path)
 
 
+async def stay_online_forever():
+    """Keep the support account showing 'online' in Telegram 24/7 (status expires ~5 min after the last update)."""
+    while True:
+        try:
+            if tg_client.is_connected():
+                await tg_client(functions.account.UpdateStatusRequest(offline=False))
+        except Exception as e:
+            log.warning("online status update failed: %s", e)
+        await asyncio.sleep(30)
+
+
+async def keep_alive_ping():
+    """Hit our own public URL every 8 min so Render's free tier never puts the service to sleep (needs RENDER_EXTERNAL_URL or KEEPALIVE_URL)."""
+    url = (os.getenv("KEEPALIVE_URL") or os.getenv("RENDER_EXTERNAL_URL") or "").strip().rstrip("/")
+    if not url:
+        log.warning("No RENDER_EXTERNAL_URL/KEEPALIVE_URL: self-ping disabled (use UptimeRobot on /health instead).")
+        return
+    while True:
+        await asyncio.sleep(480)
+        try:
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=20)) as sess:
+                async with sess.get(url + "/health") as r:
+                    log.info("keep-alive ping -> %s", r.status)
+        except Exception as e:
+            log.warning("keep-alive ping failed: %s", e)
+
+
 async def background_tasks():
     while True:
         await asyncio.sleep(60)
@@ -2634,11 +2662,26 @@ async def main():
     await tg_client.start()
     me = await tg_client.get_me()
     log.info("Logged in as Support Account: %s (ID: %s, @%s)", me.first_name, me.id, me.username)
-    backup_task = asyncio.create_task(background_tasks())  # keep a reference so it is not garbage-collected
+    backup_task = asyncio.create_task(background_tasks())  # keep references so tasks are not garbage-collected
+    ping_task = asyncio.create_task(keep_alive_ping())
+    online_task = asyncio.create_task(stay_online_forever())
     try:
-        await tg_client.run_until_disconnected()
+        while True:
+            try:
+                await tg_client.run_until_disconnected()
+            except Exception:
+                log.exception("Telegram connection dropped, reconnecting in 5s")
+            await asyncio.sleep(5)
+            try:
+                if not tg_client.is_connected():
+                    await tg_client.connect()
+                    log.info("Reconnected to Telegram")
+            except Exception:
+                log.exception("Reconnect attempt failed")
     finally:
         backup_task.cancel()
+        ping_task.cancel()
+        online_task.cancel()
 
 
 if __name__ == "__main__":
