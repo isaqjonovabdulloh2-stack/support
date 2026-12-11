@@ -27,6 +27,7 @@ from matplotlib.patches import Arc, Circle, Polygon  # noqa: E402
 from PIL import Image  # noqa: E402
 from telethon import TelegramClient, events  # noqa: E402
 from telethon.sessions import StringSession  # noqa: E402
+from telethon.tl.types import MessageMediaDocument, MessageMediaPhoto  # noqa: E402
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger("sat_support")
@@ -1059,6 +1060,8 @@ async def rebuild_style_guide() -> str:
 
 async def learn_style_flow(event, text: str, media) -> None:
     vids = list(dict.fromkeys(m.group(1) for m in _YT_VIDEO_RE.finditer(text or "")))[:10]
+    if not (text or "").lower().lstrip().startswith("/style_add"):
+        media.parts = []  # plain links: never treat attachments as solutions
     if not vids and not media.parts:
         await event.reply(
             "🎓 I can't open a whole channel or playlist — please send me the individual YouTube video links "
@@ -1258,9 +1261,12 @@ class Media:
 async def extract_media(event) -> Media:
     """Photos, images sent as files, and PDFs -> Gemini parts."""
     m = Media()
-    doc = event.document
+    # Link previews (YouTube thumbnails etc.) also appear as event.photo/document in Telethon: ignore them.
+    real_photo = isinstance(event.media, MessageMediaPhoto)
+    real_doc = isinstance(event.media, MessageMediaDocument)
+    doc = event.document if real_doc else None
     try:
-        if event.photo:
+        if real_photo and event.photo:
             data = await event.download_media(bytes)
             if data:
                 m.image_bytes = data
@@ -1402,7 +1408,7 @@ async def handle_admin_message(event):
     if media.error:
         await event.reply(media.error)
         return
-    if event.photo and media.image_bytes:
+    if isinstance(event.media, MessageMediaPhoto) and media.image_bytes:
         _last_admin_photo[admin_id] = (media.image_bytes, now_ts)
 
     if low in ("/stats", "stats", "/users"):
