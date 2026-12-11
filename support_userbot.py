@@ -261,6 +261,20 @@ def _is_transient_overload(err: Exception) -> bool:
     return any(k in s for k in ("503", "429", "500", "502", "504", "UNAVAILABLE", "OVERLOADED", "RESOURCE_EXHAUSTED", "TIMEOUT"))
 
 
+def _retry_delay_from_error(err: Exception) -> float | None:
+    """Gemini 429s say how long to wait ('retryDelay': '3s' / 'retry in 3.9s')."""
+    txt = str(err)
+    for pat in (r"retryDelay['\"]?\s*:\s*['\"]?(\d+(?:\.\d+)?)s", r"retry in (\d+(?:\.\d+)?)\s*s"):
+        m = re.search(pat, txt, flags=re.IGNORECASE)
+        if m:
+            return float(m.group(1))
+    return None
+
+
+def _is_daily_quota(err: Exception) -> bool:
+    return "PERDAY" in str(err).upper().replace("_", "").replace(" ", "")
+
+
 def _is_model_problem(err: Exception) -> bool:
     """Wrong / retired model name -> switch to the fallback model instead of crashing."""
     s = str(err).upper()
@@ -304,10 +318,19 @@ async def generate_with_retry(contents, config, retries: int = 5, timeout: float
                     log.warning("Model %s unavailable (%s). Trying next model.", mdl, str(e)[:120])
                     break
                 if _is_transient_overload(e) or isinstance(e, asyncio.TimeoutError):
+                    if _is_daily_quota(e) and has_next:
+                        log.warning("Daily quota exhausted on %s. Trying next model.", mdl)
+                        break
                     if attempt < max_attempts - 1:
                         wait_s = delays[min(attempt, len(delays) - 1)]
+                        hinted = _retry_delay_from_error(e)
+                        if hinted is not None:
+                            wait_s = max(wait_s, hinted + 1.0)
+                        elif "RESOURCE_EXHAUSTED" in str(e).upper() or "429" in str(e):
+                            wait_s = max(wait_s, 20.0)  # per-minute quota windows are 60 s long
+                        wait_s = min(wait_s, 75.0)
                         log.warning("Transient Gemini error on %s (attempt %d/%d): %s. Retrying in %.1fs...",
-                                    mdl, attempt + 1, max_attempts, e, wait_s)
+                                    mdl, attempt + 1, max_attempts, str(e)[:160], wait_s)
                         await asyncio.sleep(wait_s)
                         continue
                     if has_next:
@@ -1113,6 +1136,8 @@ async def learn_style_flow(event, text: str, media) -> None:
                 log.exception("Style analysis failed for %s", url)
                 failed.append(f"{url} — {type(e).__name__}: {str(e)[:140]}")
             await progress()
+            if vid != vids[-1]:
+                await asyncio.sleep(15)  # let the per-minute token quota refill (free tier)
 
         if media.parts:
             try:
