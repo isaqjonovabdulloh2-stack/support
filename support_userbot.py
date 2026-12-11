@@ -47,8 +47,13 @@ API_ID = int(os.getenv("API_ID", "0") or 0)
 API_HASH = os.getenv("API_HASH", "")
 SESSION_STRING = os.getenv("SESSION_STRING", "")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
-MODEL_NAME = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
-FALLBACK_MODEL = os.getenv("GEMINI_FALLBACK_MODEL", "gemini-2.5-flash-lite")
+MODEL_NAME = os.getenv("GEMINI_MODEL", "").strip()
+FALLBACK_MODEL = os.getenv("GEMINI_FALLBACK_MODEL", "").strip()
+# Newest first. The bot walks this chain automatically and remembers the first model that works,
+# so retired models (e.g. gemini-2.5-flash, shut down Oct 2026) never break it.
+DEFAULT_MODEL_CHAIN = ["gemini-3.8-flash", "gemini-3.7-flash", "gemini-3.6-flash", "gemini-3.5-flash", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite"]
+_working_model: str | None = None
+_dead_models: set[str] = set()
 
 # GitHub Integration (for modifying the main bot repo directly)
 GITHUB_TOKEN = os.getenv("GITHUB_TOKEN", "").strip()
@@ -263,29 +268,40 @@ def _is_model_problem(err: Exception) -> bool:
 
 
 async def generate_with_retry(contents, config, retries: int = 5, timeout: float = 150.0):
+    """Gemini call with retries on overload and automatic model discovery on 404/retired models."""
+    global _working_model
     if not ai_client:
         raise RuntimeError("GEMINI_API_KEY is not configured.")
 
-    models_to_try = [MODEL_NAME]
-    if FALLBACK_MODEL and FALLBACK_MODEL != MODEL_NAME:
-        models_to_try.append(FALLBACK_MODEL)
+    chain = [m for m in dict.fromkeys([_working_model, MODEL_NAME, FALLBACK_MODEL, *DEFAULT_MODEL_CHAIN])
+             if m and m not in _dead_models]
+    if not chain:  # everything marked dead (e.g. temporary key problem): retry the whole chain once
+        _dead_models.clear()
+        chain = [m for m in dict.fromkeys([MODEL_NAME, FALLBACK_MODEL, *DEFAULT_MODEL_CHAIN]) if m]
 
     delays = [1.5, 3.0, 5.0, 8.0, 12.0, 15.0]
     last_err: Exception | None = None
 
-    for model_idx, mdl in enumerate(models_to_try):
-        has_fallback = model_idx < len(models_to_try) - 1
+    for model_idx, mdl in enumerate(chain):
+        has_next = model_idx < len(chain) - 1
         max_attempts = retries if model_idx == 0 else 3
         for attempt in range(max_attempts):
             try:
-                return await asyncio.wait_for(
+                resp = await asyncio.wait_for(
                     ai_client.aio.models.generate_content(model=mdl, contents=contents, config=config),
                     timeout=timeout,
                 )
+                if _working_model != mdl:
+                    log.info("Using Gemini model: %s", mdl)
+                    _working_model = mdl
+                return resp
             except Exception as e:
                 last_err = e
-                if _is_model_problem(e) and has_fallback:
-                    log.warning("Model %s unusable (%s). Switching to %s.", mdl, e, models_to_try[model_idx + 1])
+                if _is_model_problem(e):
+                    _dead_models.add(mdl)
+                    if _working_model == mdl:
+                        _working_model = None
+                    log.warning("Model %s unavailable (%s). Trying next model.", mdl, str(e)[:120])
                     break
                 if _is_transient_overload(e) or isinstance(e, asyncio.TimeoutError):
                     if attempt < max_attempts - 1:
@@ -294,10 +310,11 @@ async def generate_with_retry(contents, config, retries: int = 5, timeout: float
                                     mdl, attempt + 1, max_attempts, e, wait_s)
                         await asyncio.sleep(wait_s)
                         continue
-                    if has_fallback:
-                        log.warning("Switching from %s to fallback model %s due to overload.", mdl, models_to_try[model_idx + 1])
+                    if has_next:
+                        log.warning("Switching from %s to the next model due to overload.", mdl)
                         break
                 raise
+        # (model problem or exhausted retries) -> next model in the chain
 
     raise last_err or RuntimeError("Gemini request failed")
 
@@ -1433,6 +1450,11 @@ async def handle_admin_message(event):
         )
         return
 
+    if low == "/model":
+        await event.reply(f"🤖 Working model: `{_working_model or 'not determined yet'}`\n"
+                          f"Unavailable (skipped): `{', '.join(sorted(_dead_models)) or 'none'}`\n"
+                          f"Chain: `{', '.join(m for m in [MODEL_NAME, FALLBACK_MODEL, *DEFAULT_MODEL_CHAIN] if m)}`")
+        return
     if low.startswith("/lang"):
         arg = low.replace("/lang", "", 1).strip()
         mapping = {"uz": "uz", "uzb": "uz", "uzbek": "uz", "o'zbek": "uz", "ozbek": "uz",
