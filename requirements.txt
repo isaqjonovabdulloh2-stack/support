@@ -2,5 +2,6 @@ telethon
 google-genai
 aiohttp
 matplotlib
+numpy
 pillow
-fpdf2
+fpdf2>=2.8.0
