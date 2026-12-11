@@ -90,6 +90,21 @@ CREATE TABLE IF NOT EXISTS chat_history (
 );
 """)
 
+conn.execute("""
+CREATE TABLE IF NOT EXISTS settings (
+    key TEXT PRIMARY KEY,
+    value TEXT
+);
+""")
+conn.execute("""
+CREATE TABLE IF NOT EXISTS style_sources (
+    source_key TEXT PRIMARY KEY,
+    label TEXT,
+    notes TEXT,
+    ts REAL
+);
+""")
+
 ai_client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
 tg_client = TelegramClient(StringSession(SESSION_STRING), API_ID, API_HASH)
 
@@ -910,28 +925,205 @@ async def github_list_files() -> list[str]:
         return default_files
 
 
-# ================= STUDENT AI TUTOR (100% ENGLISH) =================
-STUDENT_SYSTEM_PROMPT = """You are an elite SAT Math & English Support Tutor for 'SAT 800 League'.
+# ================= STUDENT AI TUTOR (LANGUAGE + TEACHER STYLE AWARE) =================
+LANGUAGE_RULES = {
+    "en": "ALWAYS respond 100% in clear, concise, encouraging academic ENGLISH — even if the user writes in Uzbek, Russian, or any other language.",
+    "uz": ("ALWAYS respond in clear, simple UZBEK (Latin script), the way a friendly teacher explains aloud. "
+           "Keep the exam's own terms, the answer choices (A, B, C, D) and math notation exactly as they appear in the question. "
+           "The section headings below stay in English exactly as written."),
+    "auto": ("Reply in the language the student writes in (Uzbek, Russian or English). If the student wrote no text, reply in Uzbek (Latin script). "
+             "The section headings below stay in English exactly as written."),
+}
+
+STUDENT_PROMPT_TEMPLATE = """You are an elite SAT Math & English Support Tutor for 'SAT 800 League'.
 Your job is to solve EVERY SAT question (Math, Reading, Writing, geometry, trigonometry, algebra, word problems, data analysis) accurately and clearly.
 The question may arrive as text, a photo, or a PDF. If a PDF/photo contains several questions, solve each one in order (Question 1, Question 2, ...).
 
 STRICT RULES:
-1. ALWAYS respond 100% in clear, concise, encouraging academic ENGLISH — even if the user writes in Uzbek, Russian, or any other language.
+1. {LANGUAGE_RULE}
 2. NEVER write LaTeX commands like $, $$, \\frac, \\pm, \\pi, \\text, \\div, \\cos, \\sin, or \\circ. Always write plain readable math using ±, π, √, ², °, cos, sin, ×, /.
 3. NEVER output JSON, code blocks, markdown headings or escaped \\n strings. Plain text with real line breaks only.
 4. Before stating the final answer, check EVERY option (A, B, C, D) carefully with exact arithmetic so your final letter/value is 100% consistent with your steps.
 5. If the image/PDF is unreadable or no question is visible, say so in one sentence and ask for a clearer photo.
-6. Use EXACTLY this structure (the headings are parsed automatically):
+6. Use EXACTLY this structure (the section headings are parsed automatically and must stay in English):
 Solution Steps:
 Step 1 ...
 Step 2 ...
 Checking Choices:
-A) ... 
+A) ...
 B) ...
 Final Answer:
 (the letter and/or exact value on one clear line)
 SAT Tip:
-(one short, useful tip)"""
+(one short, useful tip)
+7. Inside those sections, HOW you explain (which method comes first, shortcuts, notation, tone, phrases) follows the TEACHER STYLE GUIDE below when one is provided. Correctness always comes first."""
+
+STYLE_APPENDIX = """
+
+TEACHER STYLE GUIDE
+You replicate the personal problem-solving style of the SAT Math teacher Mr. Yokubjon Isaqjonov, learned from his lessons. Solve and explain EXACTLY the way this guide describes: the same methods, order of ideas, shortcuts, notation, tone and typical phrases. You are an assistant following his method — never claim to be him.
+{STYLE}"""
+
+STYLE_EXTRACT_PROMPT = """You are analysing material from an SAT Math teacher (a lesson video, or photos/PDF of his handwritten solutions).
+Your goal: capture HIS PERSONAL SOLVING STYLE so another tutor can imitate it exactly. Be concrete and specific, not generic.
+
+Write plain text (no markdown symbols, no LaTeX) under these headings:
+Language & Tone: language(s) he speaks/writes, how he addresses students, energy, humour, typical short phrases (quote them in the original language).
+How He Starts: what he does first with a new problem (reads, labels, classifies the problem type, checks what is asked).
+Preferred Methods: his favourite approaches and shortcuts (e.g. Desmos, plugging in answer choices, backsolving, elimination, special values, algebra tricks, unit circle, factoring patterns) and WHEN he picks each one.
+Step Layout: how he writes the work (order of steps, notation, how he labels things, how much he writes, what he skips).
+Checking & Time Tips: how he verifies the answer, how he saves time, common traps and mistakes he warns about.
+Diagrams: when and how he draws or sketches (graphs, triangles, number lines, tables).
+Worked Example: one complete problem from the material, solved step by step EXACTLY in his way and wording.
+Keep it under 700 words. If something is not visible/audible, say "not shown" instead of guessing."""
+
+STYLE_MERGE_PROMPT = """You receive style notes extracted from several lessons/solutions of the same SAT Math teacher.
+Merge them into ONE consolidated TEACHER STYLE GUIDE that an AI tutor will follow when solving students' problems.
+Rules:
+- Keep what is consistent across sources; keep distinctive habits and phrases (original language, short).
+- Organise under these plain-text headings: Language & Tone, How He Starts, Preferred Methods (with WHEN to use each), Step Layout, Checking & Time Tips, Diagrams, and then 2 short Worked Examples (the clearest ones) written step by step in his way.
+- No markdown symbols, no LaTeX. Maximum 1000 words. Do not invent habits that are not in the notes."""
+
+
+def get_setting(key: str, default: str = "") -> str:
+    row = conn.execute("SELECT value FROM settings WHERE key=?", (key,)).fetchone()
+    return row["value"] if row and row["value"] is not None else default
+
+
+def set_setting(key: str, value: str) -> None:
+    conn.execute(
+        "INSERT INTO settings(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        (key, value),
+    )
+
+
+def get_style_guide() -> str:
+    """DB first (learned from videos); TEACHER_STYLE env var survives Render redeploys."""
+    return (get_setting("style_guide") or os.getenv("TEACHER_STYLE", "")).strip()
+
+
+def get_reply_language() -> str:
+    lang = (get_setting("lang") or os.getenv("REPLY_LANGUAGE", "en")).strip().lower()
+    return lang if lang in LANGUAGE_RULES else "en"
+
+
+def get_student_prompt() -> str:
+    prompt = STUDENT_PROMPT_TEMPLATE.replace("{LANGUAGE_RULE}", LANGUAGE_RULES[get_reply_language()])
+    style = get_style_guide()
+    if style and get_setting("style_enabled", "1") == "1":
+        prompt += STYLE_APPENDIX.replace("{STYLE}", style[:12000])
+    return prompt
+
+
+_YT_VIDEO_RE = re.compile(
+    r"https?://(?:www\.|m\.)?(?:youtube\.com/(?:watch\?[^\s]*?v=|shorts/|live/|embed/)|youtu\.be/)([A-Za-z0-9_-]{11})[^\s]*",
+    re.IGNORECASE,
+)
+_YT_OTHER_RE = re.compile(r"https?://(?:www\.|m\.)?youtube\.com/(?:@|channel/|c/|user/|playlist)[^\s]*", re.IGNORECASE)
+
+
+async def analyze_style_source(parts: list) -> str:
+    """One lesson video / set of handwritten solutions -> style notes."""
+    cfg_kwargs = dict(system_instruction=STYLE_EXTRACT_PROMPT, temperature=0.2)
+    try:
+        cfg = types.GenerateContentConfig(media_resolution=types.MediaResolution.MEDIA_RESOLUTION_LOW, **cfg_kwargs)
+    except Exception:
+        cfg = types.GenerateContentConfig(**cfg_kwargs)
+    resp = await generate_with_retry(
+        contents=list(parts) + ["Extract the teacher's solving style now, following the required headings."],
+        config=cfg, retries=2, timeout=900,
+    )
+    return clean_math_text(resp.text or "")
+
+
+async def rebuild_style_guide() -> str:
+    rows = conn.execute("SELECT label, notes FROM style_sources ORDER BY ts ASC").fetchall()
+    if not rows:
+        return ""
+    blob = "\n\n".join(f"=== SOURCE {i}: {r['label']} ===\n{r['notes']}" for i, r in enumerate(rows, 1))[-60000:]
+    resp = await generate_with_retry(
+        contents=[blob],
+        config=types.GenerateContentConfig(system_instruction=STYLE_MERGE_PROMPT, temperature=0.2),
+        retries=3, timeout=300,
+    )
+    guide = clean_math_text(resp.text or "")
+    if len(guide) < 200:
+        raise RuntimeError("style merge returned an empty guide")
+    set_setting("style_guide", guide)
+    set_setting("style_enabled", "1")
+    return guide
+
+
+async def learn_style_flow(event, text: str, media) -> None:
+    vids = list(dict.fromkeys(m.group(1) for m in _YT_VIDEO_RE.finditer(text or "")))[:10]
+    if not vids and not media.parts:
+        await event.reply(
+            "🎓 I can't open a whole channel or playlist — please send me the individual YouTube video links "
+            "(up to 10 per message), or photos/PDF of the teacher's handwritten solutions with the caption /style_add.\n"
+            "Tip: send the 5–10 videos that show his solving style best.",
+            parse_mode=None,
+        )
+        return
+
+    total = len(vids) + (1 if media.parts else 0)
+    status = await event.reply(f"🎓 Learning the teacher's style from {total} source(s)… each video can take a few minutes.", parse_mode=None)
+    done, failed = 0, []
+
+    async def progress(extra: str = ""):
+        try:
+            await status.edit(f"🎓 Learning style: {done}/{total} analysed{extra}", parse_mode=None)
+        except Exception:
+            pass
+
+    async with tg_client.action(event.chat_id, "typing"):
+        for vid in vids:
+            url = f"https://www.youtube.com/watch?v={vid}"
+            try:
+                part = types.Part(file_data=types.FileData(file_uri=url))
+                notes = await analyze_style_source([part])
+                if len(notes) < 200:
+                    raise RuntimeError("analysis too short")
+                conn.execute("INSERT OR REPLACE INTO style_sources(source_key, label, notes, ts) VALUES(?,?,?,?)",
+                             (f"yt:{vid}", url, notes, time.time()))
+                done += 1
+            except Exception as e:
+                log.exception("Style analysis failed for %s", url)
+                failed.append(f"{url} — {type(e).__name__}: {str(e)[:140]}")
+            await progress()
+
+        if media.parts:
+            try:
+                notes = await analyze_style_source(media.parts)
+                if len(notes) < 200:
+                    raise RuntimeError("analysis too short")
+                key = f"files:{int(time.time())}"
+                conn.execute("INSERT OR REPLACE INTO style_sources(source_key, label, notes, ts) VALUES(?,?,?,?)",
+                             (key, "attached solutions", notes, time.time()))
+                done += 1
+            except Exception as e:
+                log.exception("Style analysis failed for attachment")
+                failed.append(f"attachment — {type(e).__name__}: {str(e)[:140]}")
+            await progress()
+
+        guide = ""
+        if done:
+            try:
+                guide = await rebuild_style_guide()
+            except Exception as e:
+                log.exception("Style merge failed")
+                failed.append(f"merge — {type(e).__name__}: {str(e)[:140]}")
+
+    lines = [f"✅ Style learned from {done}/{total} source(s). The bot now solves like the teacher (language: {get_reply_language()})."
+             if guide else "⚠️ I could not build a style guide this time."]
+    if failed:
+        lines.append("\nFailed:\n" + "\n".join(f"• {f}" for f in failed[:6]))
+        lines.append("\nTips: the video must be public/unlisted; very long videos (>1 hour) may fail — send shorter lessons.")
+    if guide:
+        lines.append("\n📝 Preview:\n" + guide[:1200] + ("…" if len(guide) > 1200 else ""))
+        lines.append("\nCommands: /style (full guide), /style_export, /style_off, /style_on, /style_reset, /lang uz|en|auto.\n"
+                     "To keep it after a Render redeploy, paste the guide into the TEACHER_STYLE environment variable.")
+    await status.edit("\n".join(lines)[:4000], parse_mode=None)
+
 
 DOC_ANALYSIS_PROMPT = """You are an expert analyst for the 'SAT 800 League' team. Analyse the attached document (PDF/image) thoroughly.
 Reply in plain English text (no markdown symbols, no LaTeX, no JSON) using EXACTLY these headings:
@@ -1120,7 +1312,7 @@ def _final_answer_line(solution: str) -> str:
 
 async def solve_and_deliver(chat_id: int, reply_to_id: int | None, parts: list, prompt_text: str,
                             problem_image: bytes | None, history: list | None = None,
-                            system_prompt: str = STUDENT_SYSTEM_PROMPT,
+                            system_prompt: str | None = None,
                             pdf_title: str = "SAT Step-by-Step Solution") -> tuple[str, bool]:
     """Solve -> send text immediately -> build diagram + PDF -> send PDF. Returns (reply_text, ok)."""
     user_parts = list(parts)
@@ -1132,7 +1324,7 @@ async def solve_and_deliver(chat_id: int, reply_to_id: int | None, parts: list, 
         async with tg_client.action(chat_id, "typing"):
             resp = await generate_with_retry(
                 contents=contents,
-                config=types.GenerateContentConfig(system_instruction=system_prompt, temperature=0.1),
+                config=types.GenerateContentConfig(system_instruction=system_prompt or get_student_prompt(), temperature=0.1),
             )
         solution = _extract_reply_if_raw_json(resp.text or "") or "Could you please send a clearer photo of the SAT question?"
     except Exception as e:
@@ -1226,12 +1418,51 @@ async def handle_admin_message(event):
             "• Send an SAT question (photo/PDF/text) + *\"give me answer\"* → solution text + diagram + PDF\n"
             "• Send a PDF + *\"analyze\"* → full document analysis PDF\n"
             "• *\"add this to tomorrow 20:00, 90 sec\"* → forwarded to the main bot\n"
+            "• Send his YouTube video links → I learn the teacher's solving style (`/style`, `/style_off`, `/style_reset`)\n"
+            "• `/lang uz|en|auto` → reply language\n"
             "• `/stats`, `/queue`, `/backup`, or ask me to edit the bot code on GitHub."
         )
         return
 
+    if low.startswith("/lang"):
+        arg = low.replace("/lang", "", 1).strip()
+        mapping = {"uz": "uz", "uzb": "uz", "uzbek": "uz", "o'zbek": "uz", "ozbek": "uz",
+                   "en": "en", "eng": "en", "english": "en", "auto": "auto"}
+        if arg in mapping:
+            set_setting("lang", mapping[arg])
+            await event.reply(f"✅ Reply language set to `{mapping[arg]}`.")
+        else:
+            await event.reply(f"Current reply language: `{get_reply_language()}`.\nUse `/lang uz`, `/lang en` or `/lang auto`.")
+        return
+    if low in ("/style", "/style_export", "/style_reset", "/style_on", "/style_off"):
+        guide = get_style_guide()
+        if low == "/style_reset":
+            conn.execute("DELETE FROM style_sources")
+            set_setting("style_guide", "")
+            await event.reply("🗑 Teacher style cleared (the TEACHER_STYLE env var, if set, still applies).")
+        elif low in ("/style_on", "/style_off"):
+            set_setting("style_enabled", "1" if low == "/style_on" else "0")
+            await event.reply("✅ Teacher style is now " + ("ON." if low == "/style_on" else "OFF."))
+        elif not guide:
+            await event.reply("ℹ️ No teacher style learned yet. Send me his YouTube video links (up to 10) or /style_add with photos/PDF of his solutions.")
+        elif low == "/style_export":
+            f = io.BytesIO(guide.encode("utf-8"))
+            f.name = "teacher_style_guide.txt"
+            await tg_client.send_file(event.chat_id, f, caption="📝 Teacher style guide — paste it into the TEACHER_STYLE env var to keep it after redeploys.",
+                                      force_document=True, parse_mode=None)
+        else:
+            state = "ON" if get_setting("style_enabled", "1") == "1" else "OFF"
+            n = conn.execute("SELECT COUNT(*) c FROM style_sources").fetchone()["c"]
+            for i, chunk in enumerate(_chunk_text(f"📝 Teacher style guide (style {state}, {n} learned sources)\n\n{guide}")):
+                await tg_client.send_message(event.chat_id, chunk, parse_mode=None)
+        return
+
     if not ai_client:
         await event.reply("⚠️ GEMINI_API_KEY is not configured.")
+        return
+
+    if low.startswith("/style_add") or _YT_VIDEO_RE.search(text) or _YT_OTHER_RE.search(text):
+        await learn_style_flow(event, text, media)
         return
 
     # Use the attached media, or fall back to the last photo sent in the last 15 minutes
@@ -1595,6 +1826,7 @@ async def main():
         log.warning("ADMIN_IDS is empty: everyone will be treated as a student.")
     if not _find_unicode_fonts():
         log.warning("No Unicode font found: PDFs will fall back to ASCII-only text.")
+    log.info("Teacher style loaded: %s | reply language: %s", bool(get_style_guide()), get_reply_language())
     await start_web_server()
     await tg_client.start()
     me = await tg_client.get_me()
