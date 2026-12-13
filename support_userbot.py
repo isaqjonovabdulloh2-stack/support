@@ -1737,12 +1737,60 @@ def generate_stats_report() -> str:
     return "\n".join(lines)
 
 
-async def ask_main_bot(command: str, timeout: int = 20) -> str | None:
-    """Send a command to the main bot and wait for ITS reply (never reads stale messages)."""
-    async with tg_client.conversation(MAIN_BOT_USERNAME, timeout=timeout, total_timeout=timeout) as conv:
+async def ask_main_bot_messages(command: str, timeout: int = 20, idle: float = 4.0, max_msgs: int = 40) -> list:
+    """Send a command to the main bot and collect ALL of its replies (photo questions + summary), not just the first one.
+    Waits `timeout` s for the first reply, then keeps collecting until the bot is quiet for `idle` s."""
+    msgs: list = []
+    async with tg_client.conversation(MAIN_BOT_USERNAME, timeout=timeout, total_timeout=timeout + 90) as conv:
         await conv.send_message(command)
-        resp = await conv.get_response()
-        return resp.raw_text or ""
+        msgs.append(await conv.get_response(timeout=timeout))
+        while len(msgs) < max_msgs:
+            try:
+                msgs.append(await conv.get_response(timeout=idle))
+            except asyncio.TimeoutError:
+                break
+    return msgs
+
+
+async def ask_main_bot(command: str, timeout: int = 20) -> str | None:
+    """Text of everything the main bot answered (captions of photo messages included, so '#1 · date · ...' lines are never lost)."""
+    msgs = await ask_main_bot_messages(command, timeout=timeout, idle=2.5)
+    return "\n".join(m.raw_text for m in msgs if (m.raw_text or "").strip())
+
+
+async def send_main_bot_queue(event) -> None:
+    """Show the main bot's queue to the admin WITH the question pictures (photos/documents are re-sent, not dropped)."""
+    if not MAIN_BOT_USERNAME:
+        await event.reply("⚠️ `MAIN_BOT_USERNAME` is not set in Render environment variables.")
+        return
+    try:
+        msgs = await ask_main_bot_messages("/queue")
+    except asyncio.TimeoutError:
+        await event.reply(f"ℹ️ Sent `/queue` to `{MAIN_BOT_USERNAME}`, but no reply arrived within 20 seconds.")
+        return
+    except Exception as e:
+        log.exception("queue status failed")
+        await event.reply(f"❌ Could not reach `{MAIN_BOT_USERNAME}`: `{e}`")
+        return
+    await event.reply(f"📋 **Main Bot ({MAIN_BOT_USERNAME}) Queue & Questions:**")
+    for m in msgs:
+        caption = (m.raw_text or "").strip()
+        has_media = bool(m.media) and bool(getattr(m, "photo", None) or getattr(m, "document", None))
+        try:
+            if has_media:
+                try:
+                    await tg_client.send_file(event.chat_id, m.media, caption=caption[:1000] or None, parse_mode=None)
+                except Exception:
+                    data = await m.download_media(file=bytes)      # fallback: re-upload the picture itself
+                    bio = io.BytesIO(data)
+                    bio.name = "question.jpg" if getattr(m, "photo", None) else "question"
+                    await tg_client.send_file(event.chat_id, bio, caption=caption[:1000] or None, parse_mode=None)
+            elif caption:
+                await tg_client.send_message(event.chat_id, caption[:4000], parse_mode=None)
+        except Exception:
+            log.exception("could not forward a queue message")
+            if caption:
+                await tg_client.send_message(event.chat_id, caption[:4000], parse_mode=None)
 
 
 async def fetch_main_bot_queue_status() -> str:
@@ -3235,7 +3283,7 @@ async def handle_admin_message(event):
         await event.reply(generate_stats_report())
         return
     if low in ("/queue", "queue"):
-        await event.reply(await fetch_main_bot_queue_status())
+        await send_main_bot_queue(event)
         return
     if low == "/backup":
         await send_db_backup(force=True)
@@ -3376,7 +3424,7 @@ async def handle_admin_message(event):
         return
 
     if intent == "check_posted_questions":
-        await event.reply(await fetch_main_bot_queue_status())
+        await send_main_bot_queue(event)
         return
 
     if intent == "solve_for_admin":
