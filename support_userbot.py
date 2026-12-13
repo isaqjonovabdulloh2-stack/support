@@ -2885,8 +2885,11 @@ def resolve_edits(src: str, edits):
                     continue
                 a, b = a + off, b + off
             if le.strip() and not _line_matches(s_lines[b - 1], le):
-                errors.append(f"edit {i}: line {b} is {s_lines[b - 1].strip()[:90]!r}, not the {le.strip()[:90]!r} you expected as last_line. Lines around it:\n{_snippet(s_lines, b - 1, b)}")
-                continue
+                off = _find_shift(s_lines, b - 1, le, reach=8)
+                if off is None or not (a < b + off <= n):
+                    errors.append(f"edit {i}: line {b} is {s_lines[b - 1].strip()[:90]!r}, not the {le.strip()[:90]!r} you expected as last_line. Lines around it:\n{_snippet(s_lines, b - 1, b)}")
+                    continue
+                b += off
             ranges.append((a, b, _split_replace(rep_raw)))
         elif ia is not None:
             if not (0 <= ia <= n):
