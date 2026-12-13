@@ -1795,29 +1795,37 @@ Guidelines:
 
 
 CODE_EDITOR_PROMPT = """You are a senior Python engineer making a precise change to ONE file in the GitHub repository of a Telegram bot that runs in production.
-You receive the current full source of the target file and the Admin's instruction (the instruction may be a voice transcript in Uzbek/Russian/English, possibly with small recognition errors; infer the intent, but never invent requirements). An attached PDF/image, if any, is a specification.
+You receive the current source of the target file WITH LINE NUMBERS ("  123| code"; the number and the "| " are NOT part of the code) and the Admin's instruction (it may be a voice transcript in Uzbek/Russian/English, possibly with small recognition errors; infer the intent, but never invent requirements). An attached PDF/image, if any, is a specification or a screenshot of the problem: read it carefully.
 
-DO NOT return the whole file. Return SEARCH/REPLACE edits only, as ONE valid JSON object:
+WORK METHOD (do this silently before answering):
+1. Find in the numbered listing every function/handler/constant the instruction is about (search for command names, button texts, keywords). Note their line numbers.
+2. Read the whole relevant function and the code that calls it. Understand the data it uses (variables, DB columns, helper functions) from the listing.
+3. Only then decide the edits. Use ONLY names, functions, decorators and variables that really exist in the listing (or that you add yourself). NEVER invent code from another framework or another file.
+
+Return LINE-BASED edits as ONE valid JSON object (no markdown fences):
 {
-  "plan": "2-5 short sentences: what must change, which functions/handlers are affected, what could break",
+  "plan": "2-5 short sentences: what must change, with the line numbers / function names affected, what could break",
   "commit_message": "short imperative git message in English",
   "summary_of_changes": "clear English explanation for the Admin of what changed and why (3-8 lines)",
   "edits": [
-    {"find": "EXACT existing text copied character-for-character from the file (3-15 lines, enough context to be unique)", "replace": "the new text"}
+    {"start_line": 120, "end_line": 134, "first_line": "text of line 120", "last_line": "text of line 134", "replace": "the new code that replaces lines 120-134"},
+    {"insert_after_line": 200, "anchor_line": "text of line 200", "replace": "new code inserted after line 200"}
   ]
 }
-If the instruction is too ambiguous or the file does not contain what is needed to do it safely, return ONLY {"clarify": "one short question for the Admin"} instead.
+- REPLACE lines: start_line..end_line (inclusive) are removed and "replace" is put in their place. DELETE: "replace" is "".
+- INSERT: use insert_after_line (0 = top of the file) and put only the NEW code in "replace".
+- ALL line numbers refer to the numbered listing you were given; every edit is applied to that original listing at once, so never adjust numbers for other edits. Edits must not overlap.
+- "first_line" / "last_line" / "anchor_line" = the text of that line copied from the listing (without the number); they are used to double-check your line numbers, so copy them carefully.
+- "replace" is plain code with correct absolute indentation, WITHOUT line-number prefixes. Replace whole logical blocks (complete statements / whole functions); never cut a statement in half.
+If the instruction is too ambiguous, or the thing the Admin talks about does not exist in this file, do not guess: return ONLY {"use_file": "<other repo file that obviously contains it>"} when the repo file list shows a better file, otherwise ONLY {"clarify": "one short question for the Admin"}.
 
-EDIT RULES (violations make the edit fail and be retried):
-1. "find" must occur EXACTLY ONCE in the file. Copy it exactly, with the same indentation and quotes. Include a distinctive neighbouring line to make it unique.
-2. To INSERT code: set "find" to an existing anchor (a few lines) and "replace" to that anchor plus the new code. To DELETE: "replace" is "" (or the anchor without the deleted lines).
-3. Edits are applied in order, each on the result of the previous one. Keep them small and non-overlapping.
-4. Keep Python indentation and syntax perfect. Every new name you use must be defined or imported (add the import with its own edit near the other imports).
-5. Do NOT remove, rename or break existing functions, handlers, database tables/columns, environment variables, backups or other features unless the Admin explicitly asked. Preserve existing behaviour that was not mentioned.
-6. Write production-grade code: handle None/empty values, wrap network/DB calls in try/except with logging, never block the event loop with slow synchronous work, no placeholders, no TODOs, no commented-out junk.
-7. Match the file's existing style, naming and language of user-facing messages.
-8. If a bug is described, find the ROOT CAUSE in the code and fix it, do not just hide the symptom.
-Output JSON only, no markdown fences."""
+QUALITY RULES (violations make the edit fail and be retried):
+1. Keep Python indentation and syntax perfect. Every new name you use must be defined or imported (add the import with its own edit near the other imports).
+2. Do NOT remove, rename or break existing functions, handlers, database tables/columns, environment variables, backups or other features unless the Admin explicitly asked. Preserve existing behaviour that was not mentioned.
+3. Write production-grade code: handle None/empty values, wrap network/DB calls in try/except with logging, never block the event loop with slow synchronous work, no placeholders, no TODOs, no commented-out junk.
+4. Match the file's existing style, naming and the language of its user-facing messages.
+5. If a bug is described, find the ROOT CAUSE in the code and fix it, do not just hide the symptom. If a feature is requested, implement it completely (all places that need to change: storage, display, sending, deleting), not a half version.
+Output JSON only."""
 
 
 # ================= VOICE MESSAGES (speech -> text -> same pipeline as typed text) =================
@@ -2653,7 +2661,7 @@ _EDITABLE_EXT = (".py", ".txt", ".md", ".json", ".toml", ".yml", ".yaml", ".html
 _pending_edits: dict[int, dict] = {}     # admin_id -> edit waiting for "ha / yes"
 _last_commit: dict[int, dict] = {}       # admin_id -> info needed by /undo
 _PENDING_TTL = 900
-_EDIT_ATTEMPTS = 3
+_EDIT_ATTEMPTS = 5
 
 _YES_RE = re.compile(r"/?(?:confirm|yes|ok(?:ay)?|oke|y|ha|xa|да|давай|tasdiq\w*|push|yubor\w*|davom\w*|подтвер\w*)(?:\s+(?:yubor|push|tasdiqla|qil|ok|mayli|davom\s*et|давай))?")
 _NO_RE = re.compile(r"/?(?:cancel|no|nope|stop|yo['’ʻ`]?q|bekor(?:\s+qil)?|нет|отмена|не\s+надо)")
@@ -2692,45 +2700,258 @@ def _resolve_target_file(route_target: str, text: str, repo_files: list[str]) ->
     return (route_target or GITHUB_MAIN_FILE or "main.py").strip().lstrip("/")
 
 
-def _apply_one_edit(src: str, find: str, replace: str) -> tuple[str | None, str]:
-    find = find.replace("\r\n", "\n")
-    replace = replace.replace("\r\n", "\n")
-    if not find.strip():
-        return None, "'find' is empty"
-    n = src.count(find)
-    if n == 1:
-        return src.replace(find, replace, 1), ""
-    if n > 1:
-        return None, f"'find' matches {n} places in the file; include more surrounding lines so it is unique"
-    # tolerant fallback: same lines, ignoring trailing spaces
-    s_lines = src.split("\n")
-    f_lines = [ln.rstrip() for ln in find.strip("\n").split("\n")]
+_LN_PREFIX_RE = re.compile(r"^\s*\d+\| ?")
+
+
+def _numbered(code: str) -> str:
+    """Source listing with line numbers: the AI points at lines instead of retyping code (retyping is what failed)."""
+    return "\n".join(f"{i:>5}| {ln}" for i, ln in enumerate(code.split("\n"), 1))
+
+
+def _strip_line_numbers(text: str) -> str:
+    lines = text.split("\n")
+    filled = [ln for ln in lines if ln.strip()]
+    if filled and all(_LN_PREFIX_RE.match(ln) for ln in filled):
+        return "\n".join(_LN_PREFIX_RE.sub("", ln, count=1) for ln in lines)
+    return text
+
+
+def _norm_line(s: str) -> str:
+    s = (s or "").replace("’", "'").replace("‘", "'").replace("“", '"').replace("”", '"')
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def _indent_of(s: str) -> int:
+    return len(s) - len(s.lstrip(" "))
+
+
+def _snippet(lines: list[str], start0: int, end0: int, pad: int = 2, limit: int = 14) -> str:
+    a = max(0, start0 - pad)
+    b = min(len(lines), max(end0, start0 + 1) + pad, a + limit)
+    return "\n".join(f"{i + 1:>5}| {lines[i]}" for i in range(a, b))
+
+
+def _split_replace(text: str) -> list[str]:
+    raw = (text or "").replace("\r\n", "\n")
+    if not raw:
+        return []
+    t = _strip_line_numbers(raw)
+    if t.endswith("\n"):
+        t = t[:-1]
+    return t.split("\n")
+
+
+def _line_matches(actual: str, expected: str) -> bool:
+    import difflib
+    a, b = _norm_line(actual), _norm_line(expected)
+    if not b:
+        return True
+    if not a:
+        return False
+    if a == b or (len(b) >= 8 and (a.startswith(b) or b.startswith(a))):
+        return True
+    return difflib.SequenceMatcher(None, a, b).ratio() >= 0.9
+
+
+def _find_shift(s_lines: list[str], idx0: int, expected: str, reach: int = 25) -> int | None:
+    """The AI miscounted lines by a few: find the nearest line that really is `expected` (None if none or ambiguous)."""
+    for d in range(1, reach + 1):
+        up = idx0 - d >= 0 and _line_matches(s_lines[idx0 - d], expected)
+        down = idx0 + d < len(s_lines) and _line_matches(s_lines[idx0 + d], expected)
+        if up and down:
+            return None
+        if up:
+            return -d
+        if down:
+            return d
+    return None
+
+
+def _reindent(rep: list[str], file_first: str, find_first: str) -> list[str]:
+    delta = _indent_of(file_first) - _indent_of(find_first)
+    if delta == 0:
+        return rep
+    out = []
+    for ln in rep:
+        if not ln.strip():
+            out.append(ln)
+        elif delta > 0:
+            out.append(" " * delta + ln)
+        else:
+            out.append(ln[min(-delta, _indent_of(ln)):])
+    return out
+
+
+def _locate_block(s_lines: list[str], find_text: str):
+    """Find `find_text` in the file even when the AI got spaces/quotes/indent slightly wrong.
+    Returns (start0, end0, level, find_first_line, error)."""
+    import difflib
+    f_lines = _strip_line_numbers(find_text.replace("\r\n", "\n")).split("\n")
+    while f_lines and not f_lines[0].strip():
+        f_lines.pop(0)
+    while f_lines and not f_lines[-1].strip():
+        f_lines.pop()
+    if not f_lines:
+        return None, None, 0, "", "'find' is empty"
     k = len(f_lines)
-    hits = [i for i in range(len(s_lines) - k + 1) if all(s_lines[i + j].rstrip() == f_lines[j] for j in range(k))]
-    if len(hits) == 1:
-        i = hits[0]
-        rep_lines = replace.strip("\n").split("\n") if replace.strip("\n") else []
-        return "\n".join(s_lines[:i] + rep_lines + s_lines[i + k:]), ""
-    if len(hits) > 1:
-        return None, f"'find' matches {len(hits)} places in the file; include more surrounding lines so it is unique"
-    first = next((ln.strip() for ln in f_lines if ln.strip()), "")[:80]
-    return None, f"'find' text was not found in the file (first line: {first!r}). Copy it character-for-character from the current code"
+    f_first = f_lines[0]
+    if k <= len(s_lines):
+        for level, fn in enumerate((lambda x: x, lambda x: x.rstrip(), _norm_line), 1):
+            fl = [fn(x) for x in f_lines]
+            sl = [fn(x) for x in s_lines]
+            hits = [i for i in range(len(s_lines) - k + 1) if sl[i:i + k] == fl]
+            if len(hits) == 1:
+                return hits[0], hits[0] + k, level, f_first, ""
+            if len(hits) > 1:
+                where = ", ".join(str(h + 1) for h in hits[:6])
+                return None, None, 0, f_first, (f"'find' matches {len(hits)} places (starting at lines {where}); "
+                                               f"use start_line/end_line from the numbered listing instead")
+    # fuzzy: anchor on the first line and on the two longest lines of the block
+    nf_lines = [_norm_line(x) for x in f_lines]
+    nf = "\n".join(nf_lines)
+    n_s = [_norm_line(x) for x in s_lines]
+    longest = sorted(range(k), key=lambda j: -len(nf_lines[j]))[:2]
+    starts: set[int] = set()
+    for j in {0, *longest}:
+        target = nf_lines[j]
+        if len(target) < 6:
+            continue
+        sm_line = difflib.SequenceMatcher(None, autojunk=False)
+        sm_line.set_seq2(target)
+        for pos, ln in enumerate(n_s):
+            if not ln:
+                continue
+            sm_line.set_seq1(ln)
+            if sm_line.real_quick_ratio() >= 0.8 and sm_line.quick_ratio() >= 0.8 and sm_line.ratio() >= 0.8:
+                st = pos - j
+                if 0 <= st <= len(s_lines) - k:
+                    starts.add(st)
+    scored = []
+    sm = difflib.SequenceMatcher(None, autojunk=False)
+    sm.set_seq2(nf)
+    for st in starts:
+        sm.set_seq1("\n".join(n_s[st:st + k]))
+        scored.append((sm.ratio(), st))
+    scored.sort(reverse=True)
+    if scored and scored[0][0] >= 0.9 and (len(scored) == 1 or scored[0][0] - scored[1][0] >= 0.03):
+        return scored[0][1], scored[0][1] + k, 3, f_first, ""
+    first = next((x.strip() for x in f_lines if x.strip()), "")[:80]
+    if scored and scored[0][0] >= 0.5:
+        shown = "\n---\n".join(_snippet(s_lines, st, st + k, pad=0, limit=12) for _r, st in scored[:2])
+        return None, None, 0, f_first, (f"'find' text was not found (first line: {first!r}). The closest real code is:\n{shown}\n"
+                                       f"Use start_line/end_line from the numbered listing instead of retyping code")
+    return None, None, 0, f_first, (f"'find' text was not found and nothing similar exists in this file (first line: {first!r}). "
+                                   f"Do NOT invent code that is not in the numbered listing. If the feature lives in another repo file, "
+                                   f"answer {{\"use_file\": \"<file>\"}}; otherwise answer {{\"clarify\": \"...\"}}")
 
 
-def apply_edits(src: str, edits) -> tuple[str, list[str]]:
-    errors: list[str] = []
-    out = src
+def _to_int(v) -> int | None:
+    try:
+        return int(str(v).strip())
+    except (TypeError, ValueError):
+        return None
+
+
+def resolve_edits(src: str, edits):
+    """Apply the AI's edits to `src`. All line numbers refer to the ORIGINAL file, so edits cannot shift each other.
+    Returns (new_code, errors, normalized_edits); normalized edits are text based so they can be re-applied if GitHub changed meanwhile."""
     if not isinstance(edits, list) or not edits:
-        return src, ["no edits were returned"]
+        return src, ["no edits were returned"], []
+    s_lines = src.replace("\r\n", "\n").split("\n")
+    n = len(s_lines)
+    errors: list[str] = []
+    ranges: list[tuple[int, int, list[str]]] = []
     for i, e in enumerate(edits, 1):
         if not isinstance(e, dict):
             errors.append(f"edit {i}: not an object")
             continue
-        new, err = _apply_one_edit(out, str(e.get("find") or ""), str(e.get("replace") or ""))
-        if err:
-            errors.append(f"edit {i}: {err}")
+        rep_raw = e.get("replace", e.get("new", e.get("new_text")))
+        rep_raw = "" if rep_raw is None else str(rep_raw)
+        sl = _to_int(e.get("start_line"))
+        ia = _to_int(e.get("insert_after_line"))
+        find = e.get("find", e.get("search", e.get("old")))
+        if sl is not None:
+            el = _to_int(e.get("end_line"))
+            el = sl if el is None else el
+            if not (1 <= sl <= el <= n):
+                errors.append(f"edit {i}: lines {sl}-{el} are outside the file (it has {n} lines)")
+                continue
+            a, b = sl - 1, el
+            fe, le = str(e.get("first_line") or ""), str(e.get("last_line") or "")
+            if fe.strip() and not _line_matches(s_lines[a], fe):
+                off = _find_shift(s_lines, a, fe)
+                if off is None or not (0 <= b + off <= n) or a + off < 0:
+                    errors.append(f"edit {i}: line {sl} is {s_lines[a].strip()[:90]!r}, not the {fe.strip()[:90]!r} you expected. Lines around it:\n{_snippet(s_lines, a, b)}")
+                    continue
+                a, b = a + off, b + off
+            if le.strip() and not _line_matches(s_lines[b - 1], le):
+                errors.append(f"edit {i}: line {b} is {s_lines[b - 1].strip()[:90]!r}, not the {le.strip()[:90]!r} you expected as last_line. Lines around it:\n{_snippet(s_lines, b - 1, b)}")
+                continue
+            ranges.append((a, b, _split_replace(rep_raw)))
+        elif ia is not None:
+            if not (0 <= ia <= n):
+                errors.append(f"edit {i}: insert_after_line {ia} is outside the file (it has {n} lines)")
+                continue
+            anchor = str(e.get("anchor_line") or "")
+            if ia > 0 and anchor.strip() and not _line_matches(s_lines[ia - 1], anchor):
+                off = _find_shift(s_lines, ia - 1, anchor)
+                if off is None or not (0 <= ia + off <= n):
+                    errors.append(f"edit {i}: line {ia} is {s_lines[ia - 1].strip()[:90]!r}, not the {anchor.strip()[:90]!r} you expected as anchor_line. Lines around it:\n{_snippet(s_lines, ia - 1, ia)}")
+                    continue
+                ia += off
+            rep = _split_replace(rep_raw)
+            if not rep:
+                errors.append(f"edit {i}: there is nothing to insert")
+                continue
+            ranges.append((ia, ia, rep))
+        elif isinstance(find, str) and find.strip():
+            a, b, level, f_first, err = _locate_block(s_lines, find)
+            if err:
+                errors.append(f"edit {i}: {err}")
+                continue
+            rep = _split_replace(rep_raw)
+            if level >= 2:
+                rep = _reindent(rep, s_lines[a], f_first)
+            ranges.append((a, b, rep))
         else:
-            out = new
+            errors.append(f"edit {i}: needs start_line/end_line (replace or delete), insert_after_line (insert) or 'find'")
+    ranges.sort(key=lambda r: (r[0], r[1]))
+    for p, q in zip(ranges, ranges[1:]):
+        if q[0] < p[1] or (p[0] == p[1] == q[0] == q[1]):
+            errors.append(f"two edits touch the same lines (around line {q[0] + 1}); merge them into one edit")
+            break
+    if errors:
+        return src, errors, []
+    normalized = []
+    for a, b, rep in ranges:
+        if a < b:
+            normalized.append({"find": "\n".join(s_lines[a:b]), "replace": "\n".join(rep)})
+        else:
+            lo = max(0, a - 2)
+            while lo > 0 and not "".join(s_lines[lo:a]).strip():
+                lo -= 1
+            if a > 0:
+                win = s_lines[lo:a]
+                t = 0
+                while t < len(win) - 1 and not win[-1 - t].strip():
+                    t += 1
+                core = win[:len(win) - t] if t else win
+                normalized.append({"find": "\n".join(core), "replace": "\n".join(core + rep)})
+            else:
+                win = s_lines[0:3]
+                h = 0
+                while h < len(win) - 1 and not win[h].strip():
+                    h += 1
+                core = win[h:]
+                normalized.append({"find": "\n".join(core), "replace": "\n".join(rep + core)})
+    out = list(s_lines)
+    for a, b, rep in reversed(ranges):
+        out[a:b] = rep
+    return "\n".join(out), [], normalized
+
+
+def apply_edits(src: str, edits) -> tuple[str, list[str]]:
+    out, errors, _norm = resolve_edits(src, edits)
     return out, errors
 
 
@@ -2794,12 +3015,15 @@ def _diff_text(old: str, new: str, filename: str) -> tuple[str, int, int]:
     return "\n".join(lines) + "\n", added, removed
 
 
-async def _ask_editor(parts: list, instruction: str, target_file: str, current_code: str, feedback: str = "") -> dict | None:
+async def _ask_editor(parts: list, instruction: str, target_file: str, current_code: str, feedback: str = "",
+                      repo_files: list[str] | None = None) -> dict | None:
     body = (f"Target file: `{target_file}`\n"
+            f"Other files in the repo: {', '.join(f for f in (repo_files or []) if f != target_file and f.lower().endswith(_EDITABLE_EXT)) or '-'}\n"
             f"Admin instruction: {instruction or 'Update the bot according to the attached document.'}\n")
     if feedback:
-        body += f"\nYOUR PREVIOUS ATTEMPT WAS REJECTED:\n{feedback}\nReturn a corrected, complete JSON answer.\n"
-    body += f"\n--- CURRENT CODE OF {target_file} ---\n{current_code}"
+        body += (f"\nYOUR PREVIOUS ATTEMPT WAS REJECTED:\n{feedback}\n"
+                 f"Return a corrected, COMPLETE JSON answer (all edits again). Line numbers refer to the listing below, which is unchanged.\n")
+    body += f"\n--- CURRENT CODE OF {target_file} (with line numbers) ---\n{_numbered(current_code)}"
     resp = await generate_with_retry(
         contents=list(parts) + [body],
         config=types.GenerateContentConfig(system_instruction=CODE_EDITOR_PROMPT, response_mime_type="application/json", temperature=0.1),
@@ -2835,16 +3059,34 @@ async def edit_github_code_flow(event, admin_id: int, text: str, parts: list, ro
         new_code = ""
         warnings: list[str] = []
         last_problem = "the AI returned no usable answer"
+        norm_edits: list = []
+        tried_files = {target}
         for attempt in range(1, _EDIT_ATTEMPTS + 1):
-            result = await _ask_editor(parts, text, target, current_code, feedback)
+            result = await _ask_editor(parts, text, target, current_code, feedback, repo_files)
             if not result:
                 feedback = "Your answer was not valid JSON. Return exactly the JSON object described."
                 last_problem = "the AI returned malformed JSON"
                 continue
+            alt_raw = str(result.get("use_file") or "").strip()
+            if alt_raw and not result.get("edits"):
+                alt = _resolve_target_file(alt_raw, "", repo_files)
+                if alt in repo_files and alt not in tried_files:
+                    tried_files.add(alt)
+                    target = alt
+                    try:
+                        await status_msg.edit(f"🔀 This belongs to {target}. Reading it...", parse_mode=None)
+                    except Exception:
+                        pass
+                    current_code, file_sha = await github_get_file(target)
+                    feedback = ""
+                    continue
+                feedback = f"The file {alt_raw!r} is not usable. Work on {target}, or answer with a clarify question."
+                last_problem = f"the AI wanted another file ({alt_raw}) that is not available"
+                continue
             if result.get("clarify"):
                 await status_msg.edit(f"❓ {result['clarify']}\n\nAnswer in a message (text or voice) and I will continue.", parse_mode=None)
                 return
-            candidate, errs = apply_edits(current_code, result.get("edits"))
+            candidate, errs, norm_edits = resolve_edits(current_code, result.get("edits"))
             if not errs:
                 verrs, warnings = validate_edit(current_code, candidate, target)
                 errs = verrs
@@ -2860,7 +3102,7 @@ async def edit_github_code_flow(event, admin_id: int, text: str, parts: list, ro
             new_code = candidate
             break
         else:
-            await status_msg.edit(f"❌ I could not produce a safe change after {_EDIT_ATTEMPTS} attempts, so nothing was committed.\nLast problem: {last_problem}\nTry describing the change more precisely.", parse_mode=None)
+            await status_msg.edit(f"❌ I could not produce a safe change after {_EDIT_ATTEMPTS} attempts, so nothing was committed.\nLast problem: {last_problem}\nPlease send the request again (or name the file and the function, e.g. \"main.py queue buyrug'i\").", parse_mode=None)
             return
 
         if not new_code or new_code == current_code:
@@ -2876,7 +3118,7 @@ async def edit_github_code_flow(event, admin_id: int, text: str, parts: list, ro
             await _commit_edit(event, status_msg, admin_id, target, current_code, new_code, file_sha, commit_msg, summary, warnings)
             return
 
-        _pending_edits[admin_id] = {"file": target, "sha": file_sha, "edits": result.get("edits"), "new_code": new_code,
+        _pending_edits[admin_id] = {"file": target, "sha": file_sha, "edits": norm_edits, "new_code": new_code,
                                     "old_code": current_code, "commit_msg": commit_msg, "summary": summary,
                                     "warnings": warnings, "ts": time.time()}
         why = "this was ordered by voice" if from_voice else ("it removes or renames existing code" if warnings else "confirmation is switched on")
