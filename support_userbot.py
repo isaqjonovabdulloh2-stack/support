@@ -135,6 +135,8 @@ tg_client = TelegramClient(StringSession(SESSION_STRING), API_ID, API_HASH,
 
 # Stores last photo per admin so "send photo first, then command next" works seamlessly
 _last_admin_photo: dict[int, tuple[bytes, float]] = {}
+# Telethon allows only ONE open conversation per chat -> every talk with the main bot goes through this lock (13 forwarded questions = 13 turns in a row)
+_main_bot_lock = asyncio.Lock()
 # One question at a time per user (prevents duplicate answers / quota burn)
 _user_locks: dict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
 _render_lock = threading.Lock()
@@ -1776,14 +1778,15 @@ async def ask_main_bot_messages(command: str, timeout: int = 20, idle: float = 4
     """Send a command to the main bot and collect ALL of its replies (photo questions + summary), not just the first one.
     Waits `timeout` s for the first reply, then keeps collecting until the bot is quiet for `idle` s."""
     msgs: list = []
-    async with tg_client.conversation(MAIN_BOT_USERNAME, timeout=timeout, total_timeout=timeout + 90) as conv:
-        await conv.send_message(command)
-        msgs.append(await conv.get_response(timeout=timeout))
-        while len(msgs) < max_msgs:
-            try:
-                msgs.append(await conv.get_response(timeout=idle))
-            except asyncio.TimeoutError:
-                break
+    async with _main_bot_lock:
+        async with tg_client.conversation(MAIN_BOT_USERNAME, timeout=timeout, total_timeout=timeout + 90) as conv:
+            await conv.send_message(command)
+            msgs.append(await conv.get_response(timeout=timeout))
+            while len(msgs) < max_msgs:
+                try:
+                    msgs.append(await conv.get_response(timeout=idle))
+                except asyncio.TimeoutError:
+                    break
     return msgs
 
 
@@ -1872,6 +1875,7 @@ Guidelines:
 - Choose "show_stats" ONLY when the Admin specifically asks about support users/students/participants/analytics.
 - Choose "generate_sat_question" when the Admin asks you to CREATE / write / come up with a NEW SAT question (e.g. "misol tuzib ber", "menga sat uchun misol ber", "make me a hard geometry question") and attached no problem.
 - If the Admin refers to the question you just generated ("shu misolni", "this one", "bu yoqdi") and wants it added/scheduled, choose "add_sat_question" (the generated question is stored; its answer is given in the message).
+- "botga yukla" / "upload to the bot" / "manashularni yukla" means: add the question(s) to the main bot queue (NOT a code change). Never choose "edit_github_code" for it.
 - Choose "edit_github_code" whenever the Admin asks to modify, fix, update, or add features/rules to the bot code or PDF spec. "target_file" must be one of the available repo files: use the file the Admin names (e.g. "main.py"); if he only says "the bot" / "asosiy fayl" use "{GITHUB_MAIN_FILE}".
 - The Admin message may be a VOICE TRANSCRIPT (spoken Uzbek/Russian/English, possibly with small recognition errors or filler words). Infer the intent from meaning, not from exact wording.
 - Choose "chat" for general questions or follow-ups."""
@@ -2124,7 +2128,7 @@ async def solve_and_deliver(chat_id: int, reply_to_id: int | None, parts: list, 
 
 
 _ADD_RE = re.compile(
-    r"(/add\b|\badd\b|qo['‘’`ʼ]?sh|\bschedule|ertaga|tomorrow|bugun|\btoday\b|publish|\bpost\b|joyla|\bnavbat|\bqueue)",
+    r"(/add\b|\badd\b|yukla|qo['‘’`ʼ]?sh|\bschedule|ertaga|tomorrow|bugun|\btoday\b|publish|\bpost\b|joyla|\bnavbat|\bqueue)",
     re.IGNORECASE,
 )
 _GIVEN_ANSWER_RE = re.compile(r"\banswer\s*(?:is|=|:|-)?\s*[\(\[]?([A-Da-d]|-?\d[\d./]*)[\)\]]?\s*$", re.IGNORECASE)
@@ -2531,7 +2535,7 @@ def _looks_like_generate_request(text: str, has_media: bool) -> bool:
 
 # ================= DETERMINISTIC "ADD TO MAIN BOT" (no AI router, so it never misfires) =================
 _SCHEDULE_RE = re.compile(
-    r"(^\s*/add\b|\badd\b|\bqo['‘’`ʼ]?sh\w*|\bqo['‘’`ʼ]?y\w*|\bqoy\w*|\btashla\w*|\bjoyla\w*|\bschedule\w*)", re.IGNORECASE)
+    r"(^\s*/add\b|\badd\b|\byukla\w*|\bqo['‘’`ʼ]?sh\w*|\bqo['‘’`ʼ]?y\w*|\bqoy\w*|\btashla\w*|\bjoyla\w*|\bschedule\w*)", re.IGNORECASE)
 _NOW_RE = re.compile(r"(publish|post[_ ]?now|\bhozir\b|right now|darhol|\bnow\b)", re.IGNORECASE)
 _CAPTION_ANSWER_RE = re.compile(r"Answer:\s*([A-Da-d]\b|-?\d[\d./]*)")
 
@@ -2550,7 +2554,7 @@ def _looks_like_schedule_request(text: str, has_media: bool) -> bool:
 _last_forced_backup = 0.0
 
 
-async def add_to_main_bot(img: bytes | None, qdate: str, ans: str, tlim: int, body: str = "", window: str = "") -> tuple[bool, str, str]:
+async def add_to_main_bot(img: bytes | None, qdate: str, ans: str, tlim: int, body: str = "", window: str = "", on_exists: str = "next") -> tuple[bool, str, str]:
     """Send '/add date | answer | seconds' and CHECK that the main bot confirmed it.
     If the date is already taken it retries with 'next' (next free day). After a confirmed add it asks the main bot for an
     immediate /backup, so a restart can never lose the question. Returns (ok, command_used, main_bot_reply)."""
@@ -2561,19 +2565,20 @@ async def add_to_main_bot(img: bytes | None, qdate: str, ans: str, tlim: int, bo
         cmd = f"/add {qdate} | {ans} | {tlim}" + (f" | {window}" if window else "")
         last_reply = ""
         try:
-            async with tg_client.conversation(MAIN_BOT_USERNAME, timeout=25, total_timeout=60) as conv:
-                if img:
-                    f = io.BytesIO(img)
-                    f.name = "sat_question.jpg"
-                    await conv.send_file(f, caption=cmd)
-                else:
-                    await conv.send_message(f"{cmd}\n{body}".strip())
-                for _i in range(4):                       # skip unrelated messages (e.g. an old backup notice)
-                    resp = await conv.get_response(timeout=25)
-                    t = (resp.raw_text or "").strip()
-                    if re.search(r"(added|already exists|usage|format|❌)", t, re.IGNORECASE):
-                        last_reply = t
-                        break
+            async with _main_bot_lock:                    # one conversation at a time (fixes AlreadyInConversationError)
+                async with tg_client.conversation(MAIN_BOT_USERNAME, timeout=25, total_timeout=60) as conv:
+                    if img:
+                        f = io.BytesIO(img)
+                        f.name = "sat_question.jpg"
+                        await conv.send_file(f, caption=cmd)
+                    else:
+                        await conv.send_message(f"{cmd}\n{body}".strip())
+                    for _i in range(4):                   # skip unrelated messages (e.g. an old backup notice)
+                        resp = await conv.get_response(timeout=25)
+                        t = (resp.raw_text or "").strip()
+                        if re.search(r"(added|already exists|usage|format|❌)", t, re.IGNORECASE):
+                            last_reply = t
+                            break
         except asyncio.TimeoutError:
             pass
         except Exception as e:
@@ -2588,7 +2593,7 @@ async def add_to_main_bot(img: bytes | None, qdate: str, ans: str, tlim: int, bo
                 except Exception:
                     log.exception("could not request backup")
             return True, cmd, last_reply
-        if "already exists" in low and qdate != "next":
+        if "already exists" in low and qdate != "next" and on_exists == "next":
             qdate = "next"                                   # that day is taken -> use the next free day
             continue
         break
@@ -3369,6 +3374,38 @@ def _parse_choice(t: str) -> str | None:
     return None
 
 
+async def requeue_from_caption(event, text: str, media) -> bool:
+    """A photo whose caption is a main-bot queue line ('#5 · 2026-12-18 · C · 90s · queued'), forwarded to me or replied to,
+    is re-added to the main bot EXACTLY as written (same date, answer, seconds). No AI guessing."""
+    src, img = text, (media.image_bytes if media.present else None)
+    if not (img and _QCAPTION_RE.search(text or "")):
+        if not (text and _SCHEDULE_RE.search(text)):
+            return False
+        try:
+            rm = await event.get_reply_message() if event.is_reply else None
+        except Exception:
+            rm = None
+        if not (rm and getattr(rm, "photo", None) and _QCAPTION_RE.search(rm.raw_text or "")):
+            return False
+        img, src = await rm.download_media(file=bytes), rm.raw_text
+    m = _QCAPTION_RE.search(src)
+    qid, qdate, ans, secs, status, w_open, w_close = m.groups()
+    if not MAIN_BOT_USERNAME:
+        await event.reply("⚠️ `MAIN_BOT_USERNAME` is not set in Render environment variables.")
+        return True
+    window = f"{w_open}-{w_close}" if (w_open and w_close and ADD_INCLUDE_TIME) else ""
+    ok, cmd, reply = await add_to_main_bot(img, qdate, ans.strip(), int(secs), window=window, on_exists="skip")
+    if ok:
+        await event.reply(f"✅ #{qid} re-added: {qdate} | {ans.strip()} | {secs}s", parse_mode=None)
+    elif "already exists" in (reply or "").lower():
+        await event.reply(f"⏭ #{qid}: {qdate} already has a question in the main bot, skipped.", parse_mode=None)
+    elif reply:
+        await event.reply(f"❌ #{qid} NOT added.\nCommand: {cmd}\nMain bot said: {reply[:300]}", parse_mode=None)
+    else:
+        await event.reply(f"⚠️ #{qid}: no confirmation from {MAIN_BOT_USERNAME}. Command: {cmd}. Check /queue.", parse_mode=None)
+    return True
+
+
 async def handle_admin_message(event, _override=None):
     admin_id = event.sender_id or 0
     text = (event.raw_text or "").strip()
@@ -3420,6 +3457,9 @@ async def handle_admin_message(event, _override=None):
                 else:
                     await handle_admin_message(event, _override=("solve this SAT question step by step and give the final answer", it, "solve_for_admin"))
             return
+
+    if _override is None and await requeue_from_caption(event, text, media):
+        return
 
     if _is_results_text(text):
         ok = await notify_admins_about_winners(text, chat=None, source="admin-test")
@@ -3633,7 +3673,7 @@ async def handle_admin_message(event, _override=None):
             return
 
         ok, cmd, main_reply = await add_to_main_bot(active_photo_bytes, qdate, ans, tlim, qbody,
-                                                    window=((_parse_window(text) or pub_time) if ADD_INCLUDE_TIME else ""))
+                                                    window=(_parse_window(text) if ADD_INCLUDE_TIME else ""))
         extra_note = f"\n• **Scheduled Time:** `{pub_time}`" if pub_time else ""
         if ok:
             await event.reply(
@@ -3672,6 +3712,11 @@ async def handle_admin_message(event, _override=None):
                     await event.reply(f"🚀 Sent `/post_now {qid}` to {MAIN_BOT_USERNAME}!")
                     return
         await event.reply(f"⚠️ Checked {MAIN_BOT_USERNAME} queue, please send `/post_now ID` directly if needed.")
+        return
+
+    if intent == "edit_github_code" and re.search(r"(yukla|upload)", text, re.IGNORECASE) and not _CODE_RE.search(text):
+        await event.reply("📥 To upload questions, send each question photo (or forward it from the queue) and I'll add it to the main bot. "
+                          "Forwarded queue photos with a caption like `#5 · 2026-12-18 · C · 90s · queued` are re-added automatically.")
         return
 
     if intent == "edit_github_code":
