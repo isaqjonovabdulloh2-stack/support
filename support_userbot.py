@@ -8,6 +8,7 @@ import math
 import os
 import random
 import re
+import signal
 import sqlite3
 import tempfile
 import threading
@@ -93,41 +94,45 @@ DB_PATH = os.getenv("DB_PATH", "support_data.db")
 # ================= DATABASE SETUP =================
 conn = sqlite3.connect(DB_PATH, isolation_level=None, check_same_thread=False)
 conn.row_factory = sqlite3.Row
-conn.execute("""
-CREATE TABLE IF NOT EXISTS students (
-    user_id INTEGER PRIMARY KEY,
-    full_name TEXT,
-    username TEXT,
-    msg_count INTEGER DEFAULT 0,
-    photo_count INTEGER DEFAULT 0,
-    first_seen REAL,
-    last_seen REAL
-);
-""")
-conn.execute("""
-CREATE TABLE IF NOT EXISTS chat_history (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    user_id INTEGER,
-    role TEXT,
-    content TEXT,
-    ts REAL
-);
-""")
+def _init_schema():
+    conn.execute("""
+    CREATE TABLE IF NOT EXISTS students (
+        user_id INTEGER PRIMARY KEY,
+        full_name TEXT,
+        username TEXT,
+        msg_count INTEGER DEFAULT 0,
+        photo_count INTEGER DEFAULT 0,
+        first_seen REAL,
+        last_seen REAL
+    );
+    """)
+    conn.execute("""
+    CREATE TABLE IF NOT EXISTS chat_history (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_id INTEGER,
+        role TEXT,
+        content TEXT,
+        ts REAL
+    );
+    """)
 
-conn.execute("""
-CREATE TABLE IF NOT EXISTS settings (
-    key TEXT PRIMARY KEY,
-    value TEXT
-);
-""")
-conn.execute("""
-CREATE TABLE IF NOT EXISTS style_sources (
-    source_key TEXT PRIMARY KEY,
-    label TEXT,
-    notes TEXT,
-    ts REAL
-);
-""")
+    conn.execute("""
+    CREATE TABLE IF NOT EXISTS settings (
+        key TEXT PRIMARY KEY,
+        value TEXT
+    );
+    """)
+    conn.execute("""
+    CREATE TABLE IF NOT EXISTS style_sources (
+        source_key TEXT PRIMARY KEY,
+        label TEXT,
+        notes TEXT,
+        ts REAL
+    );
+    """)
+
+
+_init_schema()
 
 ai_client = genai.Client(api_key=GEMINI_API_KEY) if GEMINI_API_KEY else None
 tg_client = TelegramClient(StringSession(SESSION_STRING), API_ID, API_HASH,
@@ -3473,8 +3478,9 @@ async def handle_admin_message(event, _override=None):
         await send_main_bot_queue(event)
         return
     if low == "/backup":
-        await send_db_backup(force=True)
-        await event.reply("✅ Support database backup sent to Saved Messages.")
+        ok = await send_db_backup(force=True)
+        await event.reply("✅ Support database backup sent to Saved Messages." if ok else
+                          "⚠️ Backup was NOT sent (database is empty, a restore problem blocked backups, or sending failed). See the logs.")
         return
     if low in ("/start", "/help"):
         await event.reply(
@@ -3855,21 +3861,71 @@ async def on_private_message(event):
             pass
 
 
-# ================= RENDER KEEP-ALIVE & AUTO BACKUP (SAVED MESSAGES ONLY) =================
+# ================= RENDER KEEP-ALIVE & AUTO BACKUP / RESTORE (SAVED MESSAGES ONLY) =================
+# Render's free plan has NO persistent disk: every redeploy starts with an empty database.
+# So: (1) back up to Saved Messages whenever data changed, (2) restore the newest non-empty backup on startup,
+# (3) send one last backup when Render stops the service (SIGTERM) so a redeploy loses nothing.
+BACKUP_FILENAME = "support_data_backup.db"
+BACKUP_MIN_GAP = int(os.getenv("BACKUP_MIN_GAP", "300") or 300)   # seconds between automatic backups
+BACKUP_KEEP = 10                                                  # newest backups kept in Saved Messages
+_BACKUP_TABLES = ("students", "chat_history", "settings", "style_sources")
 _last_backup_ts = 0.0
+_last_backup_changes = -1
+_backup_blocked = False      # True if a backup exists but could not be restored: never overwrite it with an empty DB
+_shutting_down = False
 
 
-async def send_db_backup(force: bool = False):
-    global _last_backup_ts
-    if not force and (time.time() - _last_backup_ts < 3600):
-        return
-    _last_backup_ts = time.time()
+def _db_row_count(c) -> int:
+    total = 0
+    for t in _BACKUP_TABLES:
+        try:
+            total += c.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0]
+        except sqlite3.Error:
+            pass
+    return total
 
-    tmp_path = os.path.join(tempfile.gettempdir(), "support_data_backup.db")
+
+def _is_backup_msg(m) -> bool:
+    try:
+        return bool(m.document and m.file and m.file.name == BACKUP_FILENAME)
+    except Exception:
+        return False
+
+
+async def _prune_old_backups():
+    try:
+        ids = []
+        async for m in tg_client.iter_messages("me", limit=400):
+            if _is_backup_msg(m):
+                ids.append(m.id)
+        old = ids[BACKUP_KEEP:]
+        if old:
+            await tg_client.delete_messages("me", old)
+    except Exception:
+        log.exception("Could not prune old backups")
+
+
+async def send_db_backup(force: bool = False, ignore_gap: bool = False) -> bool:
+    """Send a backup to Saved Messages. Returns True if a backup was really sent."""
+    global _last_backup_ts, _last_backup_changes
+    if _backup_blocked:
+        log.warning("Backup skipped: restore from the existing backup failed, so I will not overwrite it.")
+        return False
+    changes = conn.total_changes
+    if not force:
+        if not ignore_gap and time.time() - _last_backup_ts < BACKUP_MIN_GAP:
+            return False
+        if changes == _last_backup_changes:
+            return False                      # nothing changed since the last backup
+    if _db_row_count(conn) == 0:
+        log.info("Database is empty: backup skipped (it would hide the real backup).")
+        return False
+
+    tmp_path = os.path.join(tempfile.gettempdir(), BACKUP_FILENAME)
     dst = sqlite3.connect(tmp_path)
     try:
         with dst:
-            conn.backup(dst)
+            conn.backup(dst)                  # consistent copy, includes everything
     finally:
         dst.close()
 
@@ -3882,9 +3938,73 @@ async def send_db_backup(force: bool = False):
         )
     except Exception:
         log.exception("Backup send to Saved Messages failed")
+        return False
     finally:
         if os.path.exists(tmp_path):
             os.remove(tmp_path)
+    _last_backup_ts = time.time()
+    _last_backup_changes = changes
+    asyncio.create_task(_prune_old_backups())
+    return True
+
+
+async def restore_db_from_saved_messages() -> bool:
+    """On startup: if the DB is empty, load the newest backup in Saved Messages that actually contains data."""
+    global _backup_blocked, _last_backup_changes
+    if _db_row_count(conn) > 0:
+        return False
+    found_any = False
+    restore_path = os.path.join(tempfile.gettempdir(), "support_restore.db")
+    try:
+        async for m in tg_client.iter_messages("me", limit=400):      # newest first
+            if not _is_backup_msg(m):
+                continue
+            found_any = True
+            try:
+                await m.download_media(file=restore_path)
+                src = sqlite3.connect(restore_path)
+                try:
+                    n = _db_row_count(src)
+                    if n <= 0:
+                        continue                                       # empty backup (made right after a redeploy): skip
+                    src.backup(conn)                                   # replace the live DB with the backup
+                finally:
+                    src.close()
+                _init_schema()                                         # add tables newer than the backup
+                _last_backup_changes = conn.total_changes
+                log.info("Database restored from Saved Messages backup (%s rows, message %s)", n, m.id)
+                return True
+            except Exception:
+                log.exception("Could not restore from backup message %s, trying an older one", m.id)
+            finally:
+                if os.path.exists(restore_path):
+                    os.remove(restore_path)
+    except Exception:
+        log.exception("Could not read Saved Messages for restore")
+        _backup_blocked = True                                         # unknown state: do not overwrite anything
+        return False
+    if found_any:
+        log.error("Backups exist but none contained data / none could be restored: automatic backups paused.")
+        _backup_blocked = True
+    else:
+        log.info("No backup found in Saved Messages: starting with a fresh database.")
+    return False
+
+
+async def _final_backup_and_stop():
+    """Render sends SIGTERM before a redeploy: save the latest data first."""
+    global _shutting_down
+    if _shutting_down:
+        return
+    _shutting_down = True
+    try:
+        await asyncio.wait_for(send_db_backup(ignore_gap=True), timeout=20)
+    except Exception:
+        log.exception("Final backup before shutdown failed")
+    try:
+        await tg_client.disconnect()
+    except Exception:
+        pass
 
 
 async def stay_online_forever():
@@ -3952,15 +4072,25 @@ async def main():
     await tg_client.start()
     me = await tg_client.get_me()
     log.info("Logged in as Support Account: %s (ID: %s, @%s)", me.first_name, me.id, me.username)
+    await restore_db_from_saved_messages()
+    log.info("Teacher style after restore: %s | reply language: %s", bool(get_style_guide()), get_reply_language())
+    _loop = asyncio.get_running_loop()
+    for _sig in (signal.SIGTERM, signal.SIGINT):
+        try:
+            _loop.add_signal_handler(_sig, lambda: asyncio.create_task(_final_backup_and_stop()))
+        except (NotImplementedError, RuntimeError):
+            pass
     backup_task = asyncio.create_task(background_tasks())  # keep references so tasks are not garbage-collected
     ping_task = asyncio.create_task(keep_alive_ping())
     online_task = asyncio.create_task(stay_online_forever())
     try:
-        while True:
+        while not _shutting_down:
             try:
                 await tg_client.run_until_disconnected()
             except Exception:
                 log.exception("Telegram connection dropped, reconnecting in 5s")
+            if _shutting_down:
+                break
             await asyncio.sleep(5)
             try:
                 if not tg_client.is_connected():
