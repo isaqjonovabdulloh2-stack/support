@@ -76,7 +76,7 @@ SEND_PDF_ON_ADD = os.getenv("SEND_PDF_ON_ADD", "1").strip() not in ("0", "false"
 
 ADMIN_TZ_HOURS = int(os.getenv("ADMIN_TZ_HOURS", "5") or 5)   # Uzbekistan = UTC+5
 # set to 1 only if the main bot's /add accepts a 4th field "HH:MM"
-ADD_INCLUDE_TIME = os.getenv("ADD_INCLUDE_TIME", "0").strip() in ("1", "true", "yes")
+ADD_INCLUDE_TIME = os.getenv("ADD_INCLUDE_TIME", "1").strip() in ("1", "true", "yes")
 
 # Optional: only watch these chats for the main bot's "Question Closed / Daily TOP-3" posts (comma-separated chat ids). Empty = any chat.
 RESULTS_CHAT_IDS = {int(x.strip()) for x in os.getenv("RESULTS_CHAT_IDS", "").split(",") if x.strip().lstrip("-").isdigit()}
@@ -297,6 +297,14 @@ def _parse_publish_clock(text: str) -> str:
     if not m:
         return ""
     return f"{int(m.group(1)):02d}:{int(m.group(2)):02d}"
+
+
+def _parse_window(text: str) -> str:
+    """'add this 20:00-23:30' -> '20:00-23:30'; one clock -> '21:15' (opening time only); none -> ''."""
+    found = [f"{int(h):02d}:{m}" for h, m in re.findall(r"\b([01]?\d|2[0-3]):([0-5]\d)\b", text or "")]
+    if len(found) >= 2:
+        return f"{found[0]}-{found[1]}"
+    return found[0] if found else ""
 
 
 def _parse_target_date(text: str) -> str:
@@ -2542,7 +2550,7 @@ def _looks_like_schedule_request(text: str, has_media: bool) -> bool:
 _last_forced_backup = 0.0
 
 
-async def add_to_main_bot(img: bytes | None, qdate: str, ans: str, tlim: int, body: str = "") -> tuple[bool, str, str]:
+async def add_to_main_bot(img: bytes | None, qdate: str, ans: str, tlim: int, body: str = "", window: str = "") -> tuple[bool, str, str]:
     """Send '/add date | answer | seconds' and CHECK that the main bot confirmed it.
     If the date is already taken it retries with 'next' (next free day). After a confirmed add it asks the main bot for an
     immediate /backup, so a restart can never lose the question. Returns (ok, command_used, main_bot_reply)."""
@@ -2550,7 +2558,7 @@ async def add_to_main_bot(img: bytes | None, qdate: str, ans: str, tlim: int, bo
     last_reply = ""
     cmd = ""
     for _ in range(3):
-        cmd = f"/add {qdate} | {ans} | {tlim}"
+        cmd = f"/add {qdate} | {ans} | {tlim}" + (f" | {window}" if window else "")
         last_reply = ""
         try:
             async with tg_client.conversation(MAIN_BOT_USERNAME, timeout=25, total_timeout=60) as conv:
@@ -2640,7 +2648,7 @@ async def schedule_question_flow(event, text: str, admin_id: int) -> bool:
         return True
 
     pub_time = _parse_publish_clock(text)
-    ok, cmd, main_reply = await add_to_main_bot(img, qdate, ans, tlim)
+    ok, cmd, main_reply = await add_to_main_bot(img, qdate, ans, tlim, window=(_parse_window(text) if ADD_INCLUDE_TIME else ""))
     if ok:
         lines = [f"✅ Added to {MAIN_BOT_USERNAME} and backed up", f"Command: {cmd}", f"Main bot: {main_reply[:400]}"]
     elif main_reply:
@@ -2648,8 +2656,6 @@ async def schedule_question_flow(event, text: str, admin_id: int) -> bool:
     else:
         lines = [f"⚠️ No confirmation from {MAIN_BOT_USERNAME} within 25 seconds, so I can't be sure it was added.",
                  f"Command: {cmd}", "Check with /queue and send it again if it is missing."]
-    if ok and pub_time and not ADD_INCLUDE_TIME:
-        lines.append(f"ℹ️ {pub_time} was not sent: the main bot's own schedule decides the opening time.")
     await event.reply("\n".join(lines), parse_mode=None)
     return True
 
@@ -3314,7 +3320,7 @@ async def handle_edit_decision(event, admin_id: int, text: str) -> bool:
 _AVAIL_RE = re.compile(
     r"(qachon|qaysi\s+(?:payt|vaqt|soat|kun)|nechida|necha\s*da|\bwhen\b|what\s+time|at\s+what\s+time|available|mavjud|ochil\w*|когда|во сколько)",
     re.IGNORECASE)
-_QCAPTION_RE = re.compile(r"#(\d+)\s*·\s*(20\d{2}-\d{2}-\d{2})\s*·\s*(.+?)\s*·\s*(\d+)s\s*·\s*(\w+)")
+_QCAPTION_RE = re.compile(r"#(\d+)\s*·\s*(20\d{2}-\d{2}-\d{2})\s*·\s*(.+?)\s*·\s*(\d+)s\s*·\s*(\w+)(?:\s*·\s*🕗\s*(\d{2}:\d{2})\s*[–-]\s*(\d{2}:\d{2}))?")
 
 
 def _looks_like_availability_question(text: str, has_media: bool) -> bool:
@@ -3335,11 +3341,12 @@ async def answer_availability(event) -> None:
         reply_msg = None
     m = _QCAPTION_RE.search((reply_msg.raw_text or "") if reply_msg else "")
     if m:
-        qid, qdate, ans, secs, status = m.groups()
+        qid, qdate, ans, secs, status, w_open, w_close = m.groups()
+        w_open, w_close = w_open or LEAGUE_OPEN_TIME, w_close or LEAGUE_CLOSE_TIME
         if status == "open":
-            when = f"It is open right now and closes at {LEAGUE_CLOSE_TIME} (Tashkent time)."
+            when = f"It is open right now and closes at {w_close} (Tashkent time)."
         else:
-            when = f"It opens on {qdate} at {LEAGUE_OPEN_TIME} and closes at {LEAGUE_CLOSE_TIME} (Tashkent time, UTC+5)."
+            when = f"It opens on {qdate} at {w_open} and closes at {w_close} (Tashkent time, UTC+5)."
         await event.reply(f"🗓 Question #{qid} (date {qdate}, status: {status}).\n{when}\n"
                           f"Once a student presses Start, they get {secs} seconds to answer.", parse_mode=None)
         return
@@ -3625,7 +3632,8 @@ async def handle_admin_message(event, _override=None):
             await event.reply("⚠️ Could not determine the correct answer for this question. Please specify the answer (e.g., `Answer: B`).")
             return
 
-        ok, cmd, main_reply = await add_to_main_bot(active_photo_bytes, qdate, ans, tlim, qbody)
+        ok, cmd, main_reply = await add_to_main_bot(active_photo_bytes, qdate, ans, tlim, qbody,
+                                                    window=((_parse_window(text) or pub_time) if ADD_INCLUDE_TIME else ""))
         extra_note = f"\n• **Scheduled Time:** `{pub_time}`" if pub_time else ""
         if ok:
             await event.reply(
