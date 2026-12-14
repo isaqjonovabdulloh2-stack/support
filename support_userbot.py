@@ -2538,6 +2538,55 @@ def _looks_like_schedule_request(text: str, has_media: bool) -> bool:
     return bool(_SCHEDULE_RE.search(text))
 
 
+# ================= SAFE "ADD TO MAIN BOT" (checks the reply, retries on a busy date, forces a backup) =================
+_last_forced_backup = 0.0
+
+
+async def add_to_main_bot(img: bytes | None, qdate: str, ans: str, tlim: int, body: str = "") -> tuple[bool, str, str]:
+    """Send '/add date | answer | seconds' and CHECK that the main bot confirmed it.
+    If the date is already taken it retries with 'next' (next free day). After a confirmed add it asks the main bot for an
+    immediate /backup, so a restart can never lose the question. Returns (ok, command_used, main_bot_reply)."""
+    global _last_forced_backup
+    last_reply = ""
+    cmd = ""
+    for _ in range(3):
+        cmd = f"/add {qdate} | {ans} | {tlim}"
+        last_reply = ""
+        try:
+            async with tg_client.conversation(MAIN_BOT_USERNAME, timeout=25, total_timeout=60) as conv:
+                if img:
+                    f = io.BytesIO(img)
+                    f.name = "sat_question.jpg"
+                    await conv.send_file(f, caption=cmd)
+                else:
+                    await conv.send_message(f"{cmd}\n{body}".strip())
+                for _i in range(4):                       # skip unrelated messages (e.g. an old backup notice)
+                    resp = await conv.get_response(timeout=25)
+                    t = (resp.raw_text or "").strip()
+                    if re.search(r"(added|already exists|usage|format|❌)", t, re.IGNORECASE):
+                        last_reply = t
+                        break
+        except asyncio.TimeoutError:
+            pass
+        except Exception as e:
+            log.exception("forward to main bot failed")
+            return False, cmd, f"{type(e).__name__}: {e}"
+        low = last_reply.lower()
+        if "added" in low and "❌" not in last_reply:
+            if time.time() - _last_forced_backup > 20:      # main bot also backs up on its own within ~15 s
+                _last_forced_backup = time.time()
+                try:
+                    await tg_client.send_message(MAIN_BOT_USERNAME, "/backup")
+                except Exception:
+                    log.exception("could not request backup")
+            return True, cmd, last_reply
+        if "already exists" in low and qdate != "next":
+            qdate = "next"                                   # that day is taken -> use the next free day
+            continue
+        break
+    return False, cmd, last_reply
+
+
 async def schedule_question_flow(event, text: str, admin_id: int) -> bool:
     """Forward the generated / replied-to question to the main bot as '/add date | answer | seconds'.
     Returns False when it cannot know the answer (then the normal AI path handles the message)."""
@@ -2591,27 +2640,16 @@ async def schedule_question_flow(event, text: str, admin_id: int) -> bool:
         return True
 
     pub_time = _parse_publish_clock(text)
-    cmd = f"/add {qdate} | {ans} | {tlim}" + (f" | {pub_time}" if (pub_time and ADD_INCLUDE_TIME) else "")
-    f = io.BytesIO(img)
-    f.name = "sat_question.jpg"
-    main_reply = None
-    try:
-        async with tg_client.conversation(MAIN_BOT_USERNAME, timeout=20, total_timeout=20) as conv:
-            await conv.send_file(f, caption=cmd)
-            resp = await conv.get_response()
-            main_reply = (resp.raw_text or "").strip()
-    except asyncio.TimeoutError:
-        main_reply = None
-    except Exception as e:
-        log.exception("forward to main bot failed")
-        await event.reply(f"❌ Could not send to {MAIN_BOT_USERNAME}: {type(e).__name__}: {e}", parse_mode=None)
-        return True
-
-    lines = [f"✅ Sent to {MAIN_BOT_USERNAME}", f"Command: {cmd}"]
-    if pub_time and not ADD_INCLUDE_TIME:
-        lines.append(f"ℹ️ {pub_time} was not sent: I send date | answer | seconds only (the main bot's own schedule decides the time).")
-    lines.append(f"Main bot replied: {main_reply[:700]}" if main_reply else
-                 "Main bot sent no reply within 20 seconds. Check it with /queue.")
+    ok, cmd, main_reply = await add_to_main_bot(img, qdate, ans, tlim)
+    if ok:
+        lines = [f"✅ Added to {MAIN_BOT_USERNAME} and backed up", f"Command: {cmd}", f"Main bot: {main_reply[:400]}"]
+    elif main_reply:
+        lines = [f"❌ The main bot did NOT add this question", f"Command: {cmd}", f"Main bot said: {main_reply[:500]}"]
+    else:
+        lines = [f"⚠️ No confirmation from {MAIN_BOT_USERNAME} within 25 seconds, so I can't be sure it was added.",
+                 f"Command: {cmd}", "Check with /queue and send it again if it is missing."]
+    if ok and pub_time and not ADD_INCLUDE_TIME:
+        lines.append(f"ℹ️ {pub_time} was not sent: the main bot's own schedule decides the opening time.")
     await event.reply("\n".join(lines), parse_mode=None)
     return True
 
@@ -3587,22 +3625,22 @@ async def handle_admin_message(event, _override=None):
             await event.reply("⚠️ Could not determine the correct answer for this question. Please specify the answer (e.g., `Answer: B`).")
             return
 
-        cmd = f"/add {qdate} | {ans} | {tlim}"
+        ok, cmd, main_reply = await add_to_main_bot(active_photo_bytes, qdate, ans, tlim, qbody)
         extra_note = f"\n• **Scheduled Time:** `{pub_time}`" if pub_time else ""
-
-        if active_photo_bytes:
-            photo_file = io.BytesIO(active_photo_bytes)
-            photo_file.name = "sat_question.jpg"
-            await tg_client.send_file(MAIN_BOT_USERNAME, photo_file, caption=cmd)
+        if ok:
+            await event.reply(
+                f"✅ **Added to Main Bot ({MAIN_BOT_USERNAME}) and backed up!**\n\n"
+                f"• **Command:** `{cmd}`{extra_note}\n"
+                f"• **Main bot:** {main_reply[:300]}\n"
+                f"• **Tip:** Say *\"publish this question now\"* if you want to open it immediately."
+            )
+        elif main_reply:
+            await event.reply(f"❌ The main bot did NOT add this question.\nCommand: {cmd}\nMain bot said: {main_reply[:500]}", parse_mode=None)
+            return
         else:
-            await tg_client.send_message(MAIN_BOT_USERNAME, f"{cmd}\n{qbody}".strip())
-
-        await event.reply(
-            f"✅ **Question Forwarded to Main Bot ({MAIN_BOT_USERNAME})!**\n\n"
-            f"• **Command:** `{cmd}`"
-            f"{extra_note}\n"
-            f"• **Tip:** Say *\"publish this question now\"* if you want to open it immediately."
-        )
+            await event.reply(f"⚠️ No confirmation from {MAIN_BOT_USERNAME} within 25 seconds, so I can't be sure it was added.\n"
+                              f"Command: {cmd}\nCheck with /queue and send it again if it is missing.", parse_mode=None)
+            return
         if SEND_PDF_ON_ADD and (parts or qbody):
             prompt = qbody or "Solve this SAT question step-by-step and give the exact final answer."
             await solve_and_deliver(event.chat_id, None, parts, prompt, active_photo_bytes,
