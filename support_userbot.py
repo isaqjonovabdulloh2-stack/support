@@ -42,7 +42,9 @@ def _clean_repo_slug(raw_repo: str) -> str:
     s = (raw_repo or "").strip()
     s = re.sub(r"\[[^\]]*\]\([^)]*\)", "", s)
     s = s.replace("https://github.com/", "").replace("http://github.com/", "").strip("/")
-    return s or "isaqjonovabdulloh2-stack/satlanguage"
+    s = s or "isaqjonovabdulloh2-stack/satlaguage"
+    # the real repo is spelled "satlaguage": fix the old misspelled value if it is still set in Render
+    return re.sub(r"/satlanguage$", "/satlaguage", s, flags=re.IGNORECASE)
 
 
 # ================= ENVIRONMENT VARIABLES =================
@@ -60,7 +62,10 @@ _dead_models: set[str] = set()
 
 # GitHub Integration (for modifying the main bot repo directly)
 GITHUB_TOKEN = os.getenv("GITHUB_TOKEN", "").strip()
-GITHUB_REPO = _clean_repo_slug(os.getenv("GITHUB_REPO", "isaqjonovabdulloh2-stack/satlanguage"))
+GITHUB_REPO = _clean_repo_slug(os.getenv("GITHUB_REPO", "isaqjonovabdulloh2-stack/satlaguage"))
+# READ-ONLY by default: the support bot may read and explain the main bot's code, but never commits to GitHub.
+# (Set GITHUB_READONLY=0 only if the token has write access AND you want the old auto-edit behaviour back.)
+GITHUB_READONLY = os.getenv("GITHUB_READONLY", "1").strip().lower() not in ("0", "false", "no")
 GITHUB_BRANCH = os.getenv("GITHUB_BRANCH", "main").strip() or "main"
 
 # Main SAT Bot username (e.g. @sat800league_bot) to forward /add and /post_now
@@ -85,7 +90,12 @@ RESULTS_CHAT_IDS = {int(x.strip()) for x in os.getenv("RESULTS_CHAT_IDS", "").sp
 MAX_UPLOAD_MB = 15  # Gemini inline limit is ~20 MB per request
 
 # The file the admin means by "the main file" when he says "edit the bot" without naming one
-GITHUB_MAIN_FILE = os.getenv("GITHUB_MAIN_FILE", "main.py").strip() or "main.py"
+GITHUB_MAIN_FILE = os.getenv("GITHUB_MAIN_FILE", "bot.py").strip() or "bot.py"
+CODE_HELP_LINE = (
+    f"• Ask me about `{GITHUB_MAIN_FILE}` or any file of `{GITHUB_REPO}` (text or voice) → I read it from GitHub and explain / show the fix. 🔒 Read-only: I never push code.\n"
+    if GITHUB_READONLY else
+    "• Ask me to change `bot.py` (text or voice) → I patch it, verify it, push to GitHub; `/undo` reverts the last commit. Voice-ordered edits wait for your *ha / yes*.\n"
+)
 # 1 = ALWAYS show the diff and wait for "ha / yes" before pushing code. Voice-ordered edits always wait (a mis-heard word must never reach production).
 CODE_EDIT_CONFIRM = os.getenv("CODE_EDIT_CONFIRM", "0").strip() in ("1", "true", "yes")
 VOICE_MAX_SECONDS = int(os.getenv("VOICE_MAX_SECONDS", "600") or 600)   # longest voice message we accept
@@ -1348,11 +1358,13 @@ GITHUB_API = "https://api.github.com/repos/"
 
 
 def _gh_headers() -> dict:
-    return {
-        "Authorization": f"Bearer {GITHUB_TOKEN}",
+    h = {
         "Accept": "application/vnd.github+json",
         "X-GitHub-Api-Version": "2022-11-28",
     }
+    if GITHUB_TOKEN:
+        h["Authorization"] = f"Bearer {GITHUB_TOKEN}"
+    return h
 
 
 async def github_get_file(file_path: str) -> tuple[str, str]:
@@ -1376,6 +1388,8 @@ async def github_get_file(file_path: str) -> tuple[str, str]:
 
 async def github_commit_file(file_path: str, new_content: str, sha: str, commit_msg: str) -> dict:
     """Commit a file. Returns {"url": commit page, "sha": new blob sha}."""
+    if GITHUB_READONLY:
+        raise RuntimeError("GitHub is in read-only mode (GITHUB_READONLY=1): nothing was written.")
     clean_path = file_path.strip().lstrip("/")
     url = f"{GITHUB_API}{GITHUB_REPO}/contents/{clean_path}"
     payload = {
@@ -1398,7 +1412,7 @@ async def github_update_file(file_path: str, new_content: str, sha: str, commit_
 
 
 async def github_list_files() -> list[str]:
-    default_files = [GITHUB_MAIN_FILE, "bot.py", "db.py", "config.py", "scoring.py", "card.py", "requirements.txt"]
+    default_files = list(dict.fromkeys([GITHUB_MAIN_FILE, "bot.py", "db.py", "config.py", "scoring.py", "card.py", "requirements.txt"]))
     if not GITHUB_TOKEN:
         return default_files
     url = f"{GITHUB_API}{GITHUB_REPO}/git/trees/{GITHUB_BRANCH}?recursive=1"
@@ -1881,7 +1895,7 @@ Guidelines:
 - Choose "generate_sat_question" when the Admin asks you to CREATE / write / come up with a NEW SAT question (e.g. "misol tuzib ber", "menga sat uchun misol ber", "make me a hard geometry question") and attached no problem.
 - If the Admin refers to the question you just generated ("shu misolni", "this one", "bu yoqdi") and wants it added/scheduled, choose "add_sat_question" (the generated question is stored; its answer is given in the message).
 - "botga yukla" / "upload to the bot" / "manashularni yukla" means: add the question(s) to the main bot queue (NOT a code change). Never choose "edit_github_code" for it.
-- Choose "edit_github_code" whenever the Admin asks to modify, fix, update, or add features/rules to the bot code or PDF spec. "target_file" must be one of the available repo files: use the file the Admin names (e.g. "main.py"); if he only says "the bot" / "asosiy fayl" use "{GITHUB_MAIN_FILE}".
+- Choose "edit_github_code" whenever the Admin asks anything about the bot's code: to modify, fix, update, explain, review or add features/rules. (GitHub is READ-ONLY for you: you can read and explain the code and show the exact change to paste, but you never push it.) "target_file" must be one of the available repo files: use the file the Admin names (e.g. "bot.py"); if he only says "the bot" / "asosiy fayl" use "{GITHUB_MAIN_FILE}".
 - The Admin message may be a VOICE TRANSCRIPT (spoken Uzbek/Russian/English, possibly with small recognition errors or filler words). Infer the intent from meaning, not from exact wording.
 - Choose "chat" for general questions or follow-ups."""
 
@@ -3177,8 +3191,45 @@ async def _commit_edit(event, status_msg, admin_id: int, target: str, old_code: 
     )
 
 
+READONLY_CODE_PROMPT = """You are a senior Python engineer helping the Admin of the 'SAT 800 League' Telegram bot.
+You can only READ the code (GitHub is read-only for you): you can NOT change or push anything, and you must never say or imply that you changed, pushed, committed or deployed something.
+Answer the Admin's question about the code below clearly and concisely, in ENGLISH. The message may be a voice transcript in Uzbek/Russian/English.
+If the Admin asks for a change or a fix: explain what is wrong (function names + line numbers), then show the exact replacement code in a short code block that he can paste into the file himself, and say which file/function it goes in.
+Use ONLY names and code that really exist in the listing. If the thing he asks about is not in this file, say so and name the other repo file that probably contains it.
+Keep it under about 3000 characters."""
+
+
+async def readonly_code_flow(event, text: str, parts: list, route_target: str, repo_files: list[str]) -> None:
+    """GitHub is read-only: read the file and answer / explain / propose a patch as text. Never writes."""
+    target = _resolve_target_file(route_target, text, repo_files)
+    status_msg = await event.reply(f"📖 Reading {target} from GitHub ({GITHUB_REPO}, read-only)...", parse_mode=None)
+    try:
+        code, _sha = await github_get_file(target)
+        body = (f"File: `{target}` (repo {GITHUB_REPO})\n"
+                f"Other files in the repo: {', '.join(f for f in repo_files if f != target and f.lower().endswith(_EDITABLE_EXT)) or '-'}\n"
+                f"Admin message: {text or 'Explain this file.'}\n\n"
+                f"--- CODE OF {target} (with line numbers) ---\n{_numbered(code)}")
+        resp = await generate_with_retry(
+            contents=list(parts) + [body],
+            config=types.GenerateContentConfig(system_instruction=READONLY_CODE_PROMPT, temperature=0.2),
+            timeout=240,
+        )
+        answer = (resp.text or "").strip() or "I could not produce an answer. Please rephrase the question."
+        footer = "\n\n🔒 GitHub is read-only: I changed nothing. Paste the change into the file yourself."
+        chunks = _chunk_text(answer + footer)
+        await status_msg.edit(chunks[0], parse_mode=None)
+        for extra in chunks[1:]:
+            await event.reply(extra, parse_mode=None)
+    except Exception as e:
+        log.exception("Read-only code flow failed")
+        await status_msg.edit(f"❌ Could not read {target} from GitHub ({GITHUB_REPO}):\n{e}", parse_mode=None)
+
+
 async def edit_github_code_flow(event, admin_id: int, text: str, parts: list, route_target: str,
                                 repo_files: list[str], from_voice: bool) -> None:
+    if GITHUB_READONLY:
+        await readonly_code_flow(event, text, parts, route_target, repo_files)
+        return
     if not GITHUB_TOKEN:
         await event.reply("⚠️ `GITHUB_TOKEN` is missing in Render environment variables. Cannot push code changes.")
         return
@@ -3276,6 +3327,9 @@ async def handle_edit_decision(event, admin_id: int, text: str) -> bool:
         return False
 
     if _UNDO_RE.fullmatch(norm):
+        if GITHUB_READONLY:
+            await event.reply("🔒 GitHub is read-only, so I have not committed anything and there is nothing to undo.", parse_mode=None)
+            return True
         last = _last_commit.get(admin_id)
         if not last:
             await event.reply("ℹ️ There is no commit of mine to undo in this session.", parse_mode=None)
@@ -3505,9 +3559,8 @@ async def handle_admin_message(event, _override=None):
             "• *\"add this to tomorrow 20:00, 90 sec\"* → forwarded to the main bot\n"
             "• Send his YouTube video links → I learn the teacher's solving style (`/style`, `/style_off`, `/style_reset`)\n"
             "• `/lang uz|ru|en|auto` → reply language\n"
-            "• 🎙 Voice messages work everywhere: speak any command or question in Uzbek/Russian/English\n"
-            "• Ask me to change `main.py` (text or voice) → I patch it, verify it, push to GitHub; `/undo` reverts the last commit. Voice-ordered edits wait for your *ha / yes*.\n"
-            "• `/stats`, `/queue`, `/backup`"
+            "• 🎙 Voice messages work everywhere: speak any command or question in Uzbek/Russian/English\n" +
+            CODE_HELP_LINE + "• `/stats`, `/queue`, `/backup`"
         )
         return
 
