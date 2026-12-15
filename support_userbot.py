@@ -3418,6 +3418,21 @@ async def handle_admin_message(event, _override=None):
     low = text.lower()
     forced_intent = None
 
+    # league.db sent to me -> pass it to the main bot as a /restore (no AI routing, no guessing)
+    if _override is None and getattr(event, "document", None) and event.file:
+        _fname = (event.file.name or "").lower()
+        if _fname.endswith(".db") and "support" not in _fname:
+            if not MAIN_BOT_USERNAME:
+                await event.reply("⚠️ `MAIN_BOT_USERNAME` is not set in Render environment variables.")
+                return
+            try:
+                await tg_client.send_file(MAIN_BOT_USERNAME, event.document, caption="/restore", force_document=True)
+                await event.reply("📥 league.db was sent to the main bot with /restore. Check the main bot chat for the result.", parse_mode=None)
+            except Exception as e:
+                log.exception("restore forward failed")
+                await event.reply(f"❌ Could not send the file to {MAIN_BOT_USERNAME}: {e}", parse_mode=None)
+            return
+
     if _override is not None:                       # replay of a stored question after the admin chose 1 / 2
         text, media, forced_intent = _override
         low = text.lower()
