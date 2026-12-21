@@ -1473,7 +1473,9 @@ SAT Tip:
 7. Write like a calm, excellent teacher. Think silently first; the visible solution must be clean and final. NEVER write "wait", "let me recompute", "let's verify" or show a failed attempt or a self-correction, and never contradict yourself. Each step is ONE idea in one or two short sentences: what we do, why, and the result. Keep every number and angle name consistent with the problem (use the exact letters from the figure). When the problem has a figure, say in Step 1 how to mark it (which angles/sides to label).
 8. "Desmos Method:" is OPTIONAL. Include it ONLY when something is graphed or tabulated in Desmos (graphs, systems, intersections, zeros/vertex, tables and regression, scatter plots, function questions) or when the TEACHER STYLE GUIDE says Desmos is his way for this problem type. Do NOT use it for plain arithmetic, Pythagorean/trig value calculations, or anything that is just a calculator computation. Write numbered lines "Type: ..." (exact Desmos syntax: x^2, sqrt(x), abs(x), y1~mx1+b, y1~ax1^2+bx1+c) followed by "Read: ..." with the actual numbers shown on screen.
 9. NEVER invent answer choices. If the problem is a student-produced response (no A/B/C/D visible), skip "Checking Choices" and use "Check:" instead.
-10. Inside those sections, HOW you explain (which method comes first, shortcuts, notation) follows the TEACHER STYLE GUIDE below when one is provided. Use the teacher's signature phrases SPARINGLY (one or two per solution, never at the start of every step). Correctness and clarity always come first."""
+10. Inside those sections, HOW you explain (which method comes first, shortcuts, notation) follows the TEACHER STYLE GUIDE below when one is provided. Use the teacher's signature phrases SPARINGLY (one or two per solution, never at the start of every step). Correctness and clarity always come first.
+11. Scale, map, model and unit problems: first name the quantity that does NOT change (for example the real size of the district). If a picture or map of the same object is enlarged k times, 1 inch on it shows LESS real length (divide by k) and 1 square inch shows area divided by k^2.
+12. A check must use a different route from the solution (substitute back, or compare the unchanged quantity). Repeating the same multiplication is not a check."""
 
 STYLE_APPENDIX = """
 
@@ -2083,12 +2085,87 @@ def _final_answer_line(solution: str) -> str:
     return ""
 
 
+# ================= INDEPENDENT ANSWER VERIFICATION =================
+VERIFY_SOLVER_PROMPT = """Solve the SAT question(s) yourself from scratch. Read every word and figure carefully.
+Run every calculation with the code tool. Check the result by a different route (substitute back, or find a quantity that must stay unchanged).
+For each question end with one line: FINAL <question number>: <answer>"""
+
+VERIFY_JUDGE_PROMPT = """You compare the final answers of SOLUTION A and SOLUTION B to the same question(s).
+Equivalent forms (7785 and 2250000/289, "B" and the value of choice B) count as the same. Any missing or different answer means they do not agree.
+Return JSON only: {"agree": true or false}"""
+
+VERIFY_WARNING = {
+    "en": "⚠️ Two independent checks did not agree on this answer. Please ask your teacher to confirm it.",
+    "uz": "⚠️ Ikki mustaqil tekshiruv bu javobda bir xil natija bermadi. Iltimos, ustozingizdan tasdiqlatib oling.",
+    "ru": "⚠️ Две независимые проверки не сошлись в ответе. Пожалуйста, уточните у преподавателя.",
+}
+VERIFY_FAILED = {
+    "en": "⚠️ This answer could not be double-checked right now.",
+    "uz": "⚠️ Bu javobni hozircha qayta tekshirib bo‘lmadi.",
+    "ru": "⚠️ Сейчас не удалось перепроверить этот ответ.",
+}
+VERIFY_ROUNDS = 2
+
+
+async def _independent_answer(contents) -> str:
+    resp = await generate_with_retry(
+        contents=contents,
+        config=types.GenerateContentConfig(
+            system_instruction=VERIFY_SOLVER_PROMPT, temperature=0.0,
+            tools=[types.Tool(code_execution=types.ToolCodeExecution())]),
+    )
+    return (resp.text or "").strip()
+
+
+async def _answers_agree(solution: str, other: str) -> bool:
+    resp = await generate_with_retry(
+        contents=[f"SOLUTION A:\n{solution}\n\nSOLUTION B:\n{other}"],
+        config=types.GenerateContentConfig(system_instruction=VERIFY_JUDGE_PROMPT,
+                                           response_mime_type="application/json", temperature=0.0),
+    )
+    verdict = parse_json_safely(resp.text or "")
+    if not verdict or not isinstance(verdict.get("agree"), bool):
+        raise ValueError("unreadable verdict")
+    return verdict["agree"]
+
+
+async def verify_solution(contents: list, solution: str, config) -> str:
+    """Never send an unchecked answer silently: re-solve blind, repair on disagreement, else warn."""
+    warning = VERIFY_WARNING.get(get_reply_language(), VERIFY_WARNING["uz"])
+    try:
+        if not _final_answer_line(solution):
+            return solution  # not a solution (e.g. "please send a clearer photo")
+        other = await _independent_answer(contents)
+        if not other:
+            raise ValueError("empty verifier answer")
+        for round_no in range(VERIFY_ROUNDS + 1):
+            if not other:
+                break
+            if await _answers_agree(solution, other):
+                return solution
+            if round_no == VERIFY_ROUNDS:
+                break
+            review = ("Another solver got a different result. Either of you may be wrong. Re-read the question, "
+                      "find the error and write the complete clean solution in the required structure, "
+                      "without mentioning this review.\n\nYOUR SOLUTION:\n" + solution +
+                      "\n\nOTHER SOLVER:\n" + other)
+            resp = await generate_with_retry(
+                contents=contents + [types.Content(role="user", parts=[types.Part.from_text(text=review)])],
+                config=config)
+            solution = _extract_reply_if_raw_json(resp.text or "") or solution
+            other = await _independent_answer(contents)
+    except Exception:
+        log.exception("Answer verification failed")
+        warning = VERIFY_FAILED.get(get_reply_language(), VERIFY_FAILED["uz"])
+    return warning + "\n\n" + solution
+
+
 async def solve_and_deliver(chat_id: int, reply_to_id: int | None, parts: list, prompt_text: str,
                             problem_image: bytes | None, history: list | None = None,
                             system_prompt: str | None = None,
                             pdf_title: str = "SAT Step-by-Step Solution",
                             with_visuals: bool = True) -> tuple[str, bool]:
-    """Solve -> send text immediately -> build diagram + PDF -> send PDF. Returns (reply_text, ok)."""
+    """Solve -> verify -> send text -> build diagram + PDF -> send PDF. Returns (reply_text, ok)."""
     user_parts = list(parts)
     user_parts.append(types.Part.from_text(text=prompt_text))
     contents = list(history or [])
@@ -2096,18 +2173,18 @@ async def solve_and_deliver(chat_id: int, reply_to_id: int | None, parts: list, 
 
     try:
         async with tg_client.action(chat_id, "typing"):
-            resp = await generate_with_retry(
-                contents=contents,
-                config=types.GenerateContentConfig(system_instruction=system_prompt or get_student_prompt(), temperature=0.1),
-            )
-        solution = _extract_reply_if_raw_json(resp.text or "") or "Could you please send a clearer photo of the SAT question?"
+            config = types.GenerateContentConfig(system_instruction=system_prompt or get_student_prompt(), temperature=0.1)
+            resp = await generate_with_retry(contents=contents, config=config)
+            solution = _extract_reply_if_raw_json(resp.text or "") or "Could you please send a clearer photo of the SAT question?"
+            if system_prompt is None:
+                solution = await verify_solution(contents, solution, config)
     except Exception as e:
         log.exception("Gemini solve error")
         err = f"⚠️ Temporary high demand on the AI service. Please try again in a moment. ({type(e).__name__})"
         await tg_client.send_message(chat_id, err, reply_to=reply_to_id, parse_mode=None)
         return err, False
 
-    # 1) text goes out first, so the student never waits for the PDF
+    # 1) verified text goes out first, so the student never waits for the PDF
     tg_text = decorate_for_telegram(solution, closing=(system_prompt is None))
     for i, chunk in enumerate(_chunk_text(tg_text)):
         try:
@@ -2131,7 +2208,8 @@ async def solve_and_deliver(chat_id: int, reply_to_id: int | None, parts: list, 
                 f = io.BytesIO(pdf_bytes)
                 f.name = "SAT_Solution.pdf"
                 fa = _final_answer_line(solution)
-                caption = "📄 Step-by-step SAT solution (PDF)" + (f"\n✅ {fa}" if fa else "")
+                mark = "⚠️" if solution.startswith("⚠️") else "✅"
+                caption = "📄 Step-by-step SAT solution (PDF)" + (f"\n{mark} {fa}" if fa else "")
                 await tg_client.send_file(chat_id, f, caption=caption[:1000], force_document=True,
                                           reply_to=reply_to_id, parse_mode=None)
             else:
